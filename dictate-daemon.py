@@ -718,18 +718,29 @@ def _wm_class_for_window(win_id: str) -> str:
         return ""
 
 
-def _emacs_insert(text: str) -> bool:
-    """Insert text into the buffer displayed in Emacs's most-recently-active
-    visible frame, without stealing window focus. Returns True on success.
+def _emacs_insert(text: str, target_window_id: str | None = None) -> bool:
+    """Insert text into the Emacs frame matching target_window_id, falling
+    back to the first visible frame, without stealing window focus. Returns
+    True on success.
 
     A bare `(insert ...)` from emacsclient runs in the server's internal
-    " *server*" buffer (invisible), so we explicitly target the visible
-    frame's selected window's buffer.
+    " *server*" buffer (invisible), so we explicitly target a frame's
+    selected window's buffer. With more than one visible Emacs frame,
+    `visible-frame-list` order is NOT focus order — picking "the first
+    visible frame" silently inserts into whichever frame happens to sort
+    first rather than the one that was actually focused. Matching on the
+    frame's `outer-window-id` (the same X11 window ID xdotool reports)
+    against the window that was focused when recording started fixes that.
     """
     # Escape for elisp string: backslashes and double quotes only.
     escaped = text.replace("\\", "\\\\").replace('"', '\\"')
+    wid = target_window_id if target_window_id and target_window_id.isdigit() else None
+    wid_lookup = (
+        f'(seq-find (lambda (f) (equal (frame-parameter f \'outer-window-id) "{wid}")) (visible-frame-list))'
+        if wid else "nil"
+    )
     elisp = (
-        '(let* ((frame (or (car (visible-frame-list)) (selected-frame)))'
+        f'(let* ((frame (or {wid_lookup} (car (visible-frame-list)) (selected-frame)))'
         '       (win (frame-selected-window frame))'
         '       (buf (window-buffer win)))'
         '  (with-current-buffer buf'
@@ -775,7 +786,7 @@ def type_text(text: str, target_window_id: str | None = None):
         target_is_terminal = any(c in X11_TERMINAL_APP_IDS for c in target_class.split())
         # Emacs: insert via emacsclient — no focus change at all.
         if "emacs" in target_class:
-            if _emacs_insert(text):
+            if _emacs_insert(text, target_window_id):
                 log(f"Inserted into Emacs via emacsclient ({len(text)} chars)")
                 return
             # else: fall through to focus+paste
