@@ -130,6 +130,27 @@ less aggressive than faster-whisper's 0.5 / 400ms defaults).
   lasting `LONG_WORD_WARN` (3s) or more. That warning in `daemon.log` is the only
   trace this failure leaves — a 13.6s "it's" was the fingerprint that found it.
 
+### Trailing pad: must outlast VAD's min-silence
+
+Before transcription the daemon appends `TAIL_PAD_SECONDS` of silence, derived as
+`VAD_MIN_SILENCE_MS + VAD_SPEECH_PAD_MS + 0.5s` (3.1s at current settings).
+
+- **Why:** VAD only closes a speech run after `VAD_MIN_SILENCE_MS` of silence.
+  When the user stops recording right after their last word, the old 0.5s pad
+  was too short, so the final run stayed open to the very end of the clip.
+  Whisper then ended the segment early and stretched the last word over the
+  final phrase. Observed: "...estate planning attorney and" with
+  `'and' spans 25.0-30.1s`, losing "I need to find that independently." The
+  VAD-trimmed audio was only 25.3s, so this is *not* the 30s window bug above,
+  even though it leaves the same long-word fingerprint.
+- **Evidence:** on that recording, any pad of ≥1.5s total recovered the phrase
+  (VAD chunk end moved from 30.55s, the clip end, to 29.43s); 0.5s dropped it
+  with and without the initial prompt.
+- **What to watch:** if you raise `VAD_MIN_SILENCE_MS` or `VAD_SPEECH_PAD_MS`,
+  the pad grows automatically; keep it derived, not hard-coded. The pad also
+  reaches the rare no-VAD fallback, where trailing silence can invite a
+  "Thank you." hallucination; `drop_trailing_high_nsp` handles that today.
+
 ### Focused-window detection on GNOME Wayland needs the bundled extension
 
 `gnome-extension/dictation-focus@local/` is a ~40-line GNOME Shell extension

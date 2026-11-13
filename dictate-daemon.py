@@ -94,6 +94,14 @@ VAD_THRESHOLD = 0.3          # speech probability above this counts as speech
 VAD_SPEECH_PAD_MS = 600      # keep this much audio either side of each speech run
 VAD_MIN_SILENCE_MS = 2000    # only break a speech run after this much silence
 
+# Trailing silence appended before transcription. It must exceed
+# VAD_MIN_SILENCE_MS + VAD_SPEECH_PAD_MS so VAD always closes the final speech
+# run. If the user stops recording right after their last word, a shorter pad
+# leaves that run open to the very end of the clip, and Whisper then ends the
+# segment early and stretches its last word over the final phrase, dropping it
+# (see "Trailing pad" in CLAUDE.md).
+TAIL_PAD_SECONDS = (VAD_MIN_SILENCE_MS + VAD_SPEECH_PAD_MS) / 1000 + 0.5
+
 # Truncation fingerprint. A window-end truncation leaves the last decoded word
 # stretched across the skipped audio, so an implausibly long word duration is a
 # reliable signal that speech was dropped. Log it rather than fail silently.
@@ -1812,9 +1820,10 @@ class DictationDaemon:
                     f"raw t>{ev['raw_end']:.1f}s maps to compressed t-{ev['removed']:.1f}s onward"
                 )
 
-        # Pad with 0.5s of silence so Whisper finishes the final phrase before the audio ends.
+        # Pad with trailing silence so VAD closes the final speech run and
+        # Whisper finishes the final phrase before the audio ends.
         # Match audio dimensions (mono=1D, stereo=2D).
-        silence_shape = (int(0.5 * SAMPLE_RATE),) + audio_tc.shape[1:]
+        silence_shape = (int(TAIL_PAD_SECONDS * SAMPLE_RATE),) + audio_tc.shape[1:]
         silence_pad = np.zeros(silence_shape, dtype=audio_tc.dtype)
         audio_padded = np.concatenate([audio_tc, silence_pad])
 
