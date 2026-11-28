@@ -29,6 +29,7 @@ Alternative modes (less commonly used):
 | `setup-shortcut.sh`         | GNOME-specific keyboard shortcut and autostart setup                      |
 | `replacements.txt`          | Post-transcription text replacements, hot-reloaded by the daemon          |
 | `tests/`                    | pytest suite; fakes the mic, model and typing (`venv/bin/pytest`)         |
+| `TODO.md`                   | Planned features (text-to-speech)                                         |
 
 ## Configuration
 

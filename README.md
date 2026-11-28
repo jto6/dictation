@@ -246,6 +246,7 @@ dictation/
 ├── dictate-daemon.py            # Main daemon (keeps model loaded)
 ├── replacements.txt             # Post-transcription fixes (hot-reloaded)
 ├── tests/                       # Unit tests (venv/bin/pytest)
+├── TODO.md                      # Planned features
 ├── dictate-toggle.py            # Standalone toggle (slower, loads model each time)
 ├── dictate-ptt.py               # Push-to-talk mode using pynput
 ├── dictate-evdev.py             # Push-to-talk mode using evdev
