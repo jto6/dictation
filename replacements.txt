@@ -1,0 +1,80 @@
+# Post-transcription replacements, applied in order (top to bottom).
+#
+# Format, one rule per line:
+#
+#   wrong => correct
+#
+# - Lines starting with # are comments; blank lines are ignored. Comments must
+#   be on their own line (so a replacement may contain "#", e.g. "c sharp => C#").
+# - Whitespace around each side is trimmed. To keep a leading or trailing space,
+#   wrap that side in double quotes: "slash " => /
+# - Matching is case-insensitive and anchored per edge, so a key only replaces
+#   a whole token, never a fragment inside another word. The anchor depends on
+#   the key's edge character, because regex \b only marks a word/non-word
+#   transition:
+#     word-char edge   (jason, ...lint)    -> \b  (blocks "jasonville")
+#     punctuation edge (D.O.S., - -help)   -> whitespace/string-edge lookaround
+#     whitespace edge  ("slash ")          -> no anchor; the literal space is
+#                                             the boundary and is consumed
+# - Order matters: put specific rules before general ones ("slash commit"
+#   before "slash ").
+#
+# The daemon reloads this file automatically when it changes; no restart needed.
+# A file that fails to parse is reported in daemon.log and the previous rules
+# stay in effect.
+
+get commit => git commit
+get push => git push
+get pull => git pull
+get checkout => git checkout
+get branch => git branch
+get status => git status
+get diff => git diff
+get log => git log
+get add => git add
+get reset => git reset
+get stash => git stash
+get merge => git merge
+get rebase => git rebase
+get clone => git clone
+get init => git init
+lennox => Linux
+Lennox => Linux
+lennix => Linux
+Lennix => Linux
+pie test => pytest
+pie charm => PyCharm
+jason => JSON
+Jason => JSON
+yam-l => YAML
+yamel => YAML
+my pie => mypy
+my pi => mypy
+E.S. lint => ESLint
+D.O.S. => DOS
+cloudcode => Claude Code
+cloud code => Claude Code
+pseudo => sudo
+" - - " => " --"
+- -message => --message
+- -help => --help
+- -version => --version
+- -verbose => --verbose
+- -force => --force
+# Slash commands
+slash commit => /commit
+slash help => /help
+slash status => /status
+# Generic fallback for "slash X" → "/X"
+"slash " => /
+npack => NPAC
+SDV plus => SDV+
+TI-OVX => TIOVX
+CAS => kas
+Piali => Pyali
+Maren => Marin
+Autosaur => Autosar
+RP message => RPMsg
+Escort => S-Core
+Renaissance => Renesas
+Oren => Orin

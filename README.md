@@ -120,24 +120,17 @@ The selection is remembered and shown at the top of the menu on the next open. A
 
 ### Fix Transcription Errors
 
-Edit `dictate-daemon.py` and add to the `REPLACEMENTS` dictionary:
+Add a line to `replacements.txt` (the format is documented at the top of the file):
 
-```python
-REPLACEMENTS = {
-    # Existing replacements...
-    "get commit": "git commit",
-    "lennox": "Linux",
-
-    # Add your own:
-    "wrong phrase": "correct phrase",
-}
+```
+get commit => git commit
+lennox => Linux
+"slash " => /
 ```
 
-After editing, restart the daemon:
-```bash
-./start-dictation-daemon.sh stop
-./start-dictation-daemon.sh start
-```
+The daemon picks up the change on the next dictation; no restart is needed.
+If a line doesn't parse, `daemon.log` says which one and the previous rules
+stay in effect.
 
 ### Add Technical Vocabulary
 
@@ -222,6 +215,7 @@ dictation/
 ├── install.sh                   # Full auto-install script
 ├── setup-shortcut.sh            # GNOME keyboard/autostart setup
 ├── dictate-daemon.py            # Main daemon (keeps model loaded)
+├── replacements.txt             # Post-transcription fixes (hot-reloaded)
 ├── tests/                       # Unit tests (venv/bin/pytest)
 ├── dictate-toggle.py            # Standalone toggle (slower, loads model each time)
 ├── dictate-ptt.py               # Push-to-talk mode using pynput

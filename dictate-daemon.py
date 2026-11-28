@@ -115,74 +115,11 @@ npm install, pip install, sudo apt, Claude Code, API, JSON, YAML, SQL,
 pytest, mypy, eslint, webpack, venv, virtualenv, conda,
 """
 
-# Post-processing replacements: {"wrong": "correct"}
-# Add your custom replacements here.
-#
-# Matching is anchored per-side (see apply_replacements) so a key only replaces a
-# whole token, not a fragment inside another word. The anchor chosen for each edge
-# depends on that edge's character, because regex \b only marks a word/non-word
-# transition and therefore can only hinge on a word character:
-#   - word-char edge   (e.g. "jason", "...lint")   -> \b   (blocks "jasonville")
-#   - punctuation edge (e.g. "D.O.S.", "- -help")  -> whitespace/string-edge lookaround
-#   - whitespace edge  (key's own delimiter, e.g. "slash ") -> no anchor; the literal
-#     space already is the boundary and consuming it is intentional.
-# So when adding a key, its leading/trailing character determines how it is bounded.
-REPLACEMENTS = {
-    "get commit": "git commit",
-    "get push": "git push",
-    "get pull": "git pull",
-    "get checkout": "git checkout",
-    "get branch": "git branch",
-    "get status": "git status",
-    "get diff": "git diff",
-    "get log": "git log",
-    "get add": "git add",
-    "get reset": "git reset",
-    "get stash": "git stash",
-    "get merge": "git merge",
-    "get rebase": "git rebase",
-    "get clone": "git clone",
-    "get init": "git init",
-    "lennox": "Linux",
-    "Lennox": "Linux",
-    "lennix": "Linux",
-    "Lennix": "Linux",
-    "pie test": "pytest",
-    "pie charm": "PyCharm",
-    "jason": "JSON",
-    "Jason": "JSON",
-    "yam-l": "YAML",
-    "yamel": "YAML",
-    "my pie": "mypy",
-    "my pi": "mypy",
-    "E.S. lint": "ESLint",
-    "D.O.S.": "DOS",
-    "cloudcode": "Claude Code",
-    "cloud code": "Claude Code",
-    "pseudo": "sudo",
-    " - - ": " --",
-    "- -message": "--message",
-    "- -help": "--help",
-    "- -version": "--version",
-    "- -verbose": "--verbose",
-    "- -force": "--force",
-    # Slash commands
-    "slash commit": "/commit",
-    "slash help": "/help",
-    "slash status": "/status",
-    "slash ": "/",  # Generic fallback for "slash X" → "/X"
-    "npack": "NPAC",
-    "SDV plus": "SDV+",
-    "TI-OVX": "TIOVX",
-    "CAS": "kas",
-    "Piali": "Pyali",
-    "Maren": "Marin",
-    "Autosaur": "Autosar",
-    "RP message": "RPMsg",
-    "Escort": "S-Core",
-    "Renaissance": "Renesas",
-    "Oren": "Orin"
-}
+# Post-transcription replacements live in replacements.txt next to this script
+# (format and matching rules are documented at the top of that file). The file is
+# re-read whenever it changes, so adding a replacement needs no daemon restart.
+SCRIPT_DIR = Path(__file__).resolve().parent
+REPLACEMENTS_FILE = SCRIPT_DIR / "replacements.txt"
 
 # Post-processing for batch transcription. Empty list = raw (no rewrite).
 # The value is an argv list passed to subprocess; the first token must be on
@@ -524,22 +461,101 @@ def remove_segment_overlaps(seg_texts: list) -> list:
     return result
 
 
-def apply_replacements(text: str) -> str:
-    """Apply post-processing replacements to fix common transcription errors."""
-    import re
+def _unquote_rule_side(side: str) -> str:
+    side = side.strip()
+    if len(side) >= 2 and side[0] == '"' and side[-1] == '"':
+        return side[1:-1]
+    return side
 
-    # Pick the boundary anchor for one edge of a key. See the comment above
-    # REPLACEMENTS for why the choice depends on the edge character.
-    def anchor(ch, side):
-        if ch == '' or ch.isspace():
-            return ''
-        if ch.isalnum() or ch == '_':
-            return r'\b'
-        return r'(?<!\S)' if side == 'L' else r'(?!\S)'
 
-    for wrong, correct in REPLACEMENTS.items():
-        pattern = anchor(wrong[:1], 'L') + re.escape(wrong) + anchor(wrong[-1:], 'R')
-        text = re.sub(pattern, correct, text, flags=re.IGNORECASE)
+def parse_replacements(text: str) -> list:
+    """Parse replacements.txt content into an ordered list of (wrong, correct).
+
+    Raises ValueError naming the offending line, so a typo is reported rather
+    than silently dropping a rule.
+    """
+    rules = []
+    for lineno, line in enumerate(text.splitlines(), 1):
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if "=>" not in stripped:
+            raise ValueError(f"line {lineno}: expected 'wrong => correct': {stripped!r}")
+        wrong, correct = stripped.split("=>", 1)
+        wrong, correct = _unquote_rule_side(wrong), _unquote_rule_side(correct)
+        if not wrong:
+            raise ValueError(f"line {lineno}: empty left-hand side: {stripped!r}")
+        rules.append((wrong, correct))
+    return rules
+
+
+def _replacement_anchor(ch: str, side: str) -> str:
+    """Boundary anchor for one edge of a key (see the header of replacements.txt)."""
+    if ch == '' or ch.isspace():
+        return ''
+    if ch.isalnum() or ch == '_':
+        return r'\b'
+    return r'(?<!\S)' if side == 'L' else r'(?!\S)'
+
+
+def compile_replacements(rules: list) -> list:
+    """[(wrong, correct)] -> [(compiled pattern, correct)]."""
+    compiled = []
+    for wrong, correct in rules:
+        pattern = (_replacement_anchor(wrong[:1], 'L') + re.escape(wrong)
+                   + _replacement_anchor(wrong[-1:], 'R'))
+        compiled.append((re.compile(pattern, re.IGNORECASE), correct))
+    return compiled
+
+
+class ReplacementRules:
+    """replacements.txt, re-read whenever its mtime changes.
+
+    A file that is missing or fails to parse keeps the previous rules in
+    effect and logs the reason once per change, so a half-saved edit never
+    wipes out every replacement mid-dictation.
+    """
+
+    def __init__(self, path: Path):
+        self.path = path
+        self._mtime = None
+        self._compiled: list = []
+        self._lock = threading.Lock()
+
+    def get(self) -> list:
+        with self._lock:
+            try:
+                mtime = self.path.stat().st_mtime_ns
+            except OSError as e:
+                if self._mtime != "missing":
+                    log(f"Replacements file unavailable ({e}); keeping {len(self._compiled)} rule(s)")
+                    self._mtime = "missing"
+                return self._compiled
+            if mtime != self._mtime:
+                self._mtime = mtime
+                try:
+                    rules = parse_replacements(self.path.read_text())
+                    self._compiled = compile_replacements(rules)
+                    log(f"Loaded {len(rules)} replacement(s) from {self.path}")
+                except (OSError, ValueError, re.error) as e:
+                    log(f"Replacements file {self.path} not loaded ({e}); "
+                        f"keeping previous {len(self._compiled)} rule(s)")
+            return self._compiled
+
+
+_replacement_rules = ReplacementRules(REPLACEMENTS_FILE)
+
+
+def apply_replacements(text: str, compiled: list | None = None) -> str:
+    """Apply post-processing replacements to fix common transcription errors.
+
+    `compiled` defaults to the rules in replacements.txt (see ReplacementRules).
+    """
+    if compiled is None:
+        compiled = _replacement_rules.get()
+    for pattern, correct in compiled:
+        # A function replacement keeps `correct` literal (no \\1 or \\g<> parsing).
+        text = pattern.sub(lambda _m, c=correct: c, text)
     return text
 
 
@@ -2177,6 +2193,7 @@ class DictationDaemon:
 
         # Load model
         self.load_model()
+        _replacement_rules.get()  # load now so a bad file shows up in the startup log
 
         log("Daemon ready, listening for commands")
         notify("Dictation daemon started", "low")

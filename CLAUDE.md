@@ -27,6 +27,7 @@ Alternative modes (less commonly used):
 | `start-dictation-daemon.sh` | Wrapper that activates venv and sets up library paths                     |
 | `install.sh`                | Full installation script - creates venv, installs deps, sets up shortcuts |
 | `setup-shortcut.sh`         | GNOME-specific keyboard shortcut and autostart setup                      |
+| `replacements.txt`          | Post-transcription text replacements, hot-reloaded by the daemon          |
 | `tests/`                    | pytest suite; fakes the mic, model and typing (`venv/bin/pytest`)         |
 
 ## Configuration
@@ -38,8 +39,9 @@ MODEL_SIZE = "base.en"      # Whisper model: tiny.en, base.en, small.en, medium.
 DEVICE = "cpu"              # "cpu" or "cuda"
 COMPUTE_TYPE = "int8"       # "int8" for CPU, "float16" for GPU
 INITIAL_PROMPT = "..."      # Vocabulary hints for Whisper
-REPLACEMENTS = {...}        # Post-transcription text replacements
 ```
+
+Text replacements are in `replacements.txt`, not in the code.
 
 ## Design Decisions & Watch Items
 
@@ -233,7 +235,8 @@ System dependencies:
 ## Common Tasks
 
 ### Adding a new transcription replacement
-Edit the `REPLACEMENTS` dict in `dictate-daemon.py` and restart the daemon.
+Add a `wrong => correct` line to `replacements.txt`. The daemon reloads it on
+the next dictation; no restart. Order matters (specific before general).
 
 ### Running the tests
 `venv/bin/pip install -r requirements-dev.txt` once, then `venv/bin/pytest`.
