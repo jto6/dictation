@@ -72,6 +72,13 @@ MIC_STALL_SECONDS = 3.0       # warn if no audio callbacks arrive for this long
 DEAD_MIC_PEAK = 1e-4          # peak below this is digital silence (muted / wrong input)
 DEAD_MIC_CHECK_SECONDS = 3.0  # how long of digital silence before warning mid-recording
 
+# Dictation history: every recording is appended to history.jsonl (text, timing,
+# warnings), and its raw audio is kept as FLAC for HISTORY_AUDIO_DAYS so a lost
+# or mis-pasted dictation can be recovered (`history`, `repaste`) or re-tested.
+HISTORY_ENABLED = True
+HISTORY_DIR = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share") / "whisper-dictation"
+HISTORY_AUDIO_DAYS = 7  # 0 = don't keep audio
+
 # Mic gain normalization. Quiet mics (peak < NORMALIZE_THRESHOLD) have their
 # speech RMS fall below SILENCE_THRESHOLD, which makes compress_silence treat
 # an entire recording as dead air and collapse it. Normalize before processing
@@ -927,6 +934,90 @@ def refresh_audio_devices():
         log(f"PortAudio refresh failed: {e}")
 
 
+# --- Dictation history ---------------------------------------------------------
+
+class History:
+    """Append-only JSONL log of dictations, plus their raw audio for a while."""
+
+    def __init__(self, base_dir: Path, audio_days: float = HISTORY_AUDIO_DAYS):
+        self.base_dir = base_dir
+        self.file = base_dir / "history.jsonl"
+        self.audio_dir = base_dir / "audio"
+        self.audio_days = audio_days
+
+    def record(self, entry: dict, audio: np.ndarray | None = None,
+               now: datetime | None = None) -> dict:
+        """Append `entry` (with timestamp, and audio path if kept); return it."""
+        now = now or datetime.now()
+        entry = {"ts": now.isoformat(timespec="seconds"), **entry}
+        self.base_dir.mkdir(parents=True, exist_ok=True)
+        if audio is not None and len(audio) and self.audio_days > 0:
+            self.audio_dir.mkdir(parents=True, exist_ok=True)
+            path = self.audio_dir / f"{now.strftime('%Y%m%d-%H%M%S-%f')}.flac"
+            try:
+                sf.write(str(path), audio, SAMPLE_RATE, format="FLAC", subtype="PCM_16")
+                entry["audio"] = str(path)
+            except Exception as e:
+                log(f"History audio not saved: {e}")
+        with open(self.file, "a") as f:
+            f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        return entry
+
+    def recent(self, n: int = 10) -> list:
+        """The last `n` entries, oldest first. Unparseable lines are skipped."""
+        try:
+            lines = self.file.read_text().splitlines()
+        except OSError:
+            return []
+        out = []
+        for line in reversed(lines):
+            if len(out) >= n:
+                break
+            try:
+                out.append(json.loads(line))
+            except ValueError:
+                continue
+        return list(reversed(out))
+
+    def nth_text(self, n: int = 1) -> dict | None:
+        """The n-th most recent entry that produced text (1 = latest)."""
+        with_text = [e for e in self.recent(max(n, 1) + 200) if e.get("text")]
+        return with_text[-n] if 0 < n <= len(with_text) else None
+
+    def prune_audio(self, now: float | None = None) -> int:
+        """Delete saved audio older than audio_days; return how many."""
+        if not self.audio_dir.is_dir():
+            return 0
+        cutoff = (now or time.time()) - self.audio_days * 86400
+        removed = 0
+        for p in self.audio_dir.glob("*.flac"):
+            try:
+                if p.stat().st_mtime < cutoff:
+                    p.unlink()
+                    removed += 1
+            except OSError:
+                pass
+        return removed
+
+
+def format_history(entries: list, width: int = 90) -> str:
+    """One line per entry, most recent last, numbered for `repaste N`."""
+    if not entries:
+        return "No dictation history"
+    with_text = [e for e in entries if e.get("text")]
+    rank = {id(e): len(with_text) - i for i, e in enumerate(with_text)}
+    lines = []
+    for e in entries:
+        num = f"{rank[id(e)]:>3}" if id(e) in rank else "  -"
+        ts = e.get("ts", "")[5:16].replace("T", " ")
+        text = (e.get("text") or f"[{e.get('status', 'no text')}]").replace("\n", " ⏎ ")
+        if len(text) > width:
+            text = text[:width - 1] + "…"
+        warn = " ⚠" if e.get("warnings") else ""
+        lines.append(f"{num}  {ts}  {e.get('mode', '?'):<9} {e.get('duration_s', 0):5.1f}s{warn}  {text}")
+    return "\n".join(lines)
+
+
 # Maximum characters to paste in one chunk to avoid terminal buffer issues
 PASTE_CHUNK_SIZE = 300
 
@@ -1738,6 +1829,8 @@ class DictationDaemon:
         self.reframer = Reframer()
         self.segmenter = PhraseSegmenter()
         self.seg_lock = threading.Lock()  # segmenter is fed by the audio thread
+        self.session_texts: list = []     # streaming: phrases typed this recording
+        self.session_audio: list = []     # streaming: raw audio of this recording (for history)
 
         # Input device, and mic health (updated by the audio callback).
         self.audio_device = parse_device_setting(
@@ -1748,6 +1841,9 @@ class DictationDaemon:
         self.session_peak = 0.0
         self.mic_warned = False
         self._status_logged = False
+
+        self.model_desc = ""  # e.g. "medium.en cuda/int8_float16", for history
+        self.history = History(HISTORY_DIR) if HISTORY_ENABLED else None
 
         # Window that was focused when batch recording started. Used to refocus
         # before pasting so the user can switch windows during slow AI rewrites.
@@ -1796,6 +1892,7 @@ class DictationDaemon:
 
                         if validate_model(model, "cuda", ct):
                             self.model = model
+                            self.model_desc = f"{model_name} cuda/{ct}"
                             log(f"Model loaded in {time.time() - start:.2f}s (model={model_name}, device=cuda, compute={ct})")
                             return
                         else:
@@ -1815,6 +1912,7 @@ class DictationDaemon:
                 model = WhisperModel("base.en", device="cpu", compute_type="int8")
                 if validate_model(model, "cpu", "int8"):
                     self.model = model
+                    self.model_desc = "base.en cpu/int8"
                     log(f"Model loaded in {time.time() - start:.2f}s (model=base.en, device=cpu, compute=int8)")
                     return
             except Exception as e:
@@ -1825,6 +1923,7 @@ class DictationDaemon:
                 model = WhisperModel(model_size, device=device, compute_type=compute_type)
                 if validate_model(model, device, compute_type):
                     self.model = model
+                    self.model_desc = f"{model_size} {device}/{compute_type}"
                     log(f"Model loaded in {time.time() - start:.2f}s (model={model_size}, device={device}, compute={compute_type})")
                     return
             except Exception as e:
@@ -1854,6 +1953,7 @@ class DictationDaemon:
 
         # Streaming mode: score 32ms frames with the VAD and let the
         # segmenter decide phrase boundaries (see PhraseSegmenter).
+        self.session_audio.append(audio_chunk)
         with self.seg_lock:
             for frame in self.reframer.push(audio_chunk[:, 0]):
                 for item in self.segmenter.feed(frame, self._speech_prob(frame)):
@@ -1945,6 +2045,7 @@ class DictationDaemon:
 
                 if text:
                     type_text(text + " ")  # Add space between phrases
+                    self.session_texts.append(text)
                     # Update context for next phrase
                     self.previous_text = (self.previous_text + " " + text).strip()
                     # Keep context from getting too long
@@ -1963,6 +2064,8 @@ class DictationDaemon:
 
             self.audio_data = []
             self._reset_streaming_state()
+            self.session_texts = []
+            self.session_audio = []
             self.previous_text = ""  # Reset context for new recording session
             self.session_peak = 0.0
             self.last_audio_time = None
@@ -2099,6 +2202,14 @@ class DictationDaemon:
             # Wait for transcription worker to finish
             if self.transcribe_thread and self.transcribe_thread.is_alive():
                 self.transcribe_thread.join(timeout=10)
+            session_audio, self.session_audio = self.session_audio, []
+            audio = np.concatenate(session_audio, axis=0) if session_audio else None
+            text = " ".join(self.session_texts)
+            status = "typed" if text else "no_speech"
+            if not text and self._mic_was_silent():
+                status = "mic_silent"
+            self._record_history(
+                mode="streaming", audio=audio, text=text, raw_text=text, status=status)
             log("Streaming recording stopped")
             notify("⏹️ Done", "low")
             self._maybe_restore_one_shot()
@@ -2108,9 +2219,12 @@ class DictationDaemon:
         if not audio_data:
             log("No audio captured")
             notify(f"⚠️ Mic delivered no audio ({self.device_name})", "critical")
+            self._record_history(mode="batch", audio=None, text="", raw_text="",
+                                 status="no_audio")
             return "No audio"
 
         audio = np.concatenate(audio_data, axis=0)
+        raw_audio = audio  # `audio` is normalized/compressed below; history keeps the original
         duration = len(audio) / SAMPLE_RATE
         elapsed = time.time() - self.recording_start_time if hasattr(self, 'recording_start_time') else 0
         log(f"Captured {duration:.1f}s of audio (wall clock: {elapsed:.1f}s, chunks: {len(audio_data)})")
@@ -2120,6 +2234,8 @@ class DictationDaemon:
             log(f"Mic was silent for the whole recording (peak {self.session_peak:.6f}, "
                 f"input: {self.device_name}); skipping transcription")
             notify(f"⚠️ Mic was silent ({self.device_name}): muted or wrong input?", "critical")
+            self._record_history(mode="batch", audio=audio, text="", raw_text="",
+                                 status="mic_silent")
             return "Mic silent"
 
         notify("⏹️ Transcribing...", "low")
@@ -2165,6 +2281,8 @@ class DictationDaemon:
         # Re-write padded version for transcription
         sf.write(str(AUDIO_FILE), audio_padded, SAMPLE_RATE)
 
+        warnings = []
+        raw_transcript = ""
         try:
             start = time.time()
             transcribe_opts = dict(
@@ -2208,6 +2326,7 @@ class DictationDaemon:
                 for seg in segments:
                     for w in (getattr(seg, 'words', None) or []):
                         if w.end - w.start >= LONG_WORD_WARN:
+                            warnings.append(f"'{w.word.strip()}' spans {w.start:.1f}-{w.end:.1f}s")
                             log(f"  WARNING: '{w.word.strip()}' spans "
                                 f"{w.start:.1f}-{w.end:.1f}s ({w.end - w.start:.1f}s) - "
                                 f"speech was likely dropped here")
@@ -2241,13 +2360,19 @@ class DictationDaemon:
             else:
                 log(f"Transcribed in {elapsed:.2f}s: {text}")
             log(f"Raw transcript: {text}")
+            raw_transcript = text
             text = self._run_post_processor(text)
             text = text.rstrip('\n')
         except Exception as e:
             log(f"Transcription error: {e}")
+            warnings.append(f"transcription error: {e}")
             text = ""
         finally:
             AUDIO_FILE.rename(LAST_AUDIO_FILE)
+
+        self._record_history(
+            mode="batch", audio=raw_audio, text=text, raw_text=raw_transcript,
+            status="typed" if text else "no_speech", warnings=warnings)
 
         if text:
             notify(f"✓ {text[:40]}..." if len(text) > 40 else f"✓ {text}", "low")
@@ -2263,6 +2388,42 @@ class DictationDaemon:
 
     def _mic_was_silent(self) -> bool:
         return self.last_audio_time is not None and self.session_peak < DEAD_MIC_PEAK
+
+    def _record_history(self, *, mode: str, audio, text: str, raw_text: str,
+                        status: str, warnings: list | None = None):
+        """Append this recording to the history; never let it break dictation."""
+        if self.history is None:
+            return
+        try:
+            entry = {
+                "mode": mode,
+                "duration_s": round(len(audio) / SAMPLE_RATE, 2) if audio is not None else 0.0,
+                "status": status,
+                "text": text,
+                "model": self.model_desc,
+                "input": self.device_name,
+                "peak": round(self.session_peak, 5),
+            }
+            if raw_text != text:
+                entry["raw_text"] = raw_text
+            if mode == "batch" and self.batch_post_cmd:
+                entry["post_cmd"] = shlex.join(self.batch_post_cmd)
+            if warnings:
+                entry["warnings"] = warnings
+            self.history.record(entry, audio)
+            self.history.prune_audio()
+        except Exception as e:
+            log(f"History not recorded: {e}")
+
+    def repaste(self, n: int = 1) -> str:
+        """Type the n-th most recent dictation (1 = latest) at the cursor again."""
+        if self.history is None:
+            return "History is disabled"
+        entry = self.history.nth_text(n)
+        if entry is None:
+            return f"No dictation #{n} in history"
+        type_text(entry["text"])
+        return f"Repasted #{n}: {entry['text'][:60]}"
 
     def _load_post_cmd(self) -> list:
         try:
@@ -2477,6 +2638,14 @@ class DictationDaemon:
                     response = self.set_one_shot(parts[0], "raw")
                 else:
                     response = "Usage: one-shot <batch|streaming> <post_cmd>"
+            elif data == "history" or data.startswith("history "):
+                arg = data[len("history"):].strip()
+                n = int(arg) if arg.isdigit() else 10
+                response = (format_history(self.history.recent(n))
+                            if self.history else "History is disabled")
+            elif data == "repaste" or data.startswith("repaste "):
+                arg = data[len("repaste"):].strip()
+                response = self.repaste(int(arg) if arg.isdigit() else 1)
             elif data == "quit":
                 self.running = False
                 response = "Shutting down"
@@ -2514,6 +2683,9 @@ class DictationDaemon:
         except Exception as e:
             self.vad = None
             log(f"Streaming VAD unavailable ({e}); streaming mode uses the RMS gate")
+        if self.history:
+            pruned = self.history.prune_audio()
+            log(f"History: {self.history.file}" + (f" (pruned {pruned} old audio file(s))" if pruned else ""))
         _replacement_rules.get()  # load now so a bad file shows up in the startup log
 
         log("Daemon ready, listening for commands")
@@ -2552,9 +2724,14 @@ def send_command(cmd: str) -> str:
         client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         client.connect(str(SOCKET_PATH))
         client.sendall(cmd.encode())
-        response = client.recv(4096).decode()
+        chunks = []
+        while True:
+            chunk = client.recv(65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
         client.close()
-        return response
+        return b"".join(chunks).decode()
     except Exception as e:
         return f"Error: {e}"
 
@@ -2675,6 +2852,16 @@ def main():
         post_cmd = " ".join(sys.argv[3:])
         response = send_command(f"one-shot {rec_mode} {post_cmd}")
         print(response)
+    elif cmd == "history":
+        # Read the file directly so history works without the daemon.
+        n = int(sys.argv[2]) if len(sys.argv) >= 3 and sys.argv[2].isdigit() else 10
+        print(format_history(History(HISTORY_DIR).recent(n)))
+    elif cmd == "repaste":
+        if not is_daemon_running():
+            print("Daemon not running. Start with: dictate-daemon.py start")
+            sys.exit(1)
+        n = sys.argv[2] if len(sys.argv) >= 3 else "1"
+        print(send_command(f"repaste {n}"))
     elif cmd == "devices":
         configured = parse_device_setting(os.environ.get("DICTATION_AUDIO_DEVICE", AUDIO_DEVICE))
         for i, d in enumerate(sd.query_devices()):
@@ -2692,7 +2879,7 @@ def main():
               f"set-mode <batch|streaming>|"
               f"one-shot <batch|streaming> <post_cmd>|"
               f"post-cmd [raw|<wrapper> [args...]]|status|"
-              f"devices]")
+              f"history [n]|repaste [n]|devices]")
         sys.exit(1)
 
 

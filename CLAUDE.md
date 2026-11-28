@@ -40,6 +40,7 @@ DEVICE = "cpu"              # "cpu" or "cuda"
 COMPUTE_TYPE = "int8"       # "int8" for CPU, "float16" for GPU
 INITIAL_PROMPT = "..."      # Vocabulary hints for Whisper
 AUDIO_DEVICE = None         # None, index, or name substring ("C930e"); env DICTATION_AUDIO_DEVICE overrides
+HISTORY_ENABLED = True      # dictation history in ~/.local/share/whisper-dictation/
 ```
 
 Text replacements are in `replacements.txt`, not in the code.
@@ -253,6 +254,16 @@ present at process start, so a failed lookup triggers one rescan
 missing the daemon records from the default input and says so: recording from
 the wrong mic is better than not recording.
 
+### Dictation history
+
+Each recording appends a line to `~/.local/share/whisper-dictation/history.jsonl`
+(status, text, raw text before post-processing, model, input, peak, long-word
+warnings) and keeps the raw audio as FLAC for `HISTORY_AUDIO_DAYS`. Use it to
+recover a mis-pasted dictation (`repaste N`) and as test material for the
+watch items above: unlike `last-recording-raw.wav`, it isn't overwritten by
+the next dictation. It holds everything you dictated, so it's on local disk
+under your home directory, not in the repo.
+
 ## Runtime State
 
 All runtime files are in `/tmp/whisper-dictation/`:
@@ -261,6 +272,8 @@ All runtime files are in `/tmp/whisper-dictation/`:
 - `daemon.pid` - Daemon process ID
 - `daemon.log` - Log file
 - `recording.wav` - Temporary audio file (deleted after transcription)
+
+Persistent history is in `~/.local/share/whisper-dictation/` (`history.jsonl`, `audio/*.flac`).
 
 ## Dependencies
 
@@ -290,6 +303,9 @@ the next dictation; no restart. Order matters (specific before general).
 ### Running the tests
 `venv/bin/pip install -r requirements-dev.txt` once, then `venv/bin/pytest`.
 The tests never touch the live daemon's socket or files.
+
+### Recovering a dictation
+`./dictate-daemon.py history` lists recent dictations; `repaste N` types one again.
 
 ### Choosing the microphone
 `./dictate-daemon.py devices` lists inputs and shows what the setting resolves to.

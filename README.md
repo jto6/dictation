@@ -106,7 +106,22 @@ The selection is remembered and shown at the top of the menu on the next open. A
 
 # Stop daemon
 ./start-dictation-daemon.sh stop
+
+# Show recent dictations (numbered, 1 = latest)
+./start-dictation-daemon.sh history [n]
+
+# Type dictation #n again at the cursor (default: the latest)
+./start-dictation-daemon.sh repaste [n]
 ```
+
+### Dictation History
+
+Every recording is appended to `~/.local/share/whisper-dictation/history.jsonl`
+with its text, duration, mode, model, input device and any warnings. The raw
+audio is kept alongside as FLAC for 7 days (`HISTORY_AUDIO_DAYS`; set it to 0
+to keep no audio, or `HISTORY_ENABLED = False` to turn history off). Use it to
+recover a dictation that went to the wrong window, or to re-test a recording
+that transcribed badly.
 
 ## Customization
 
