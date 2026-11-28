@@ -27,6 +27,7 @@ Alternative modes (less commonly used):
 | `start-dictation-daemon.sh` | Wrapper that activates venv and sets up library paths                     |
 | `install.sh`                | Full installation script - creates venv, installs deps, sets up shortcuts |
 | `setup-shortcut.sh`         | GNOME-specific keyboard shortcut and autostart setup                      |
+| `tests/`                    | pytest suite; fakes the mic, model and typing (`venv/bin/pytest`)         |
 
 ## Configuration
 
@@ -233,6 +234,10 @@ System dependencies:
 
 ### Adding a new transcription replacement
 Edit the `REPLACEMENTS` dict in `dictate-daemon.py` and restart the daemon.
+
+### Running the tests
+`venv/bin/pip install -r requirements-dev.txt` once, then `venv/bin/pytest`.
+The tests never touch the live daemon's socket or files.
 
 ### Changing the keyboard shortcut
 Run `./setup-shortcut.sh '<New>shortcut'` or edit GNOME settings manually.

@@ -1,0 +1,2 @@
+# Test dependencies (runtime deps are installed by install.sh)
+pytest

@@ -222,6 +222,7 @@ dictation/
 ├── install.sh                   # Full auto-install script
 ├── setup-shortcut.sh            # GNOME keyboard/autostart setup
 ├── dictate-daemon.py            # Main daemon (keeps model loaded)
+├── tests/                       # Unit tests (venv/bin/pytest)
 ├── dictate-toggle.py            # Standalone toggle (slower, loads model each time)
 ├── dictate-ptt.py               # Push-to-talk mode using pynput
 ├── dictate-evdev.py             # Push-to-talk mode using evdev
@@ -300,3 +301,14 @@ Example output:
 ## License
 
 See [LICENSE](LICENSE) file.
+
+## Development
+
+```bash
+venv/bin/pip install -r requirements-dev.txt
+venv/bin/pytest
+```
+
+The tests need no microphone, GPU or running daemon: audio devices, the
+Whisper model and typing are faked, and every runtime path is redirected to
+a temporary directory.
