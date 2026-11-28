@@ -204,6 +204,34 @@ and builds arguments to match via `_ydotool_combo`.
   `_ydotool_combo` and add its key to `YDOTOOL_KEYS`. `ydotool type` is
   unaffected — its syntax is the same in both versions.
 
+### Streaming phrase detection: Silero VAD, not an RMS gate
+
+Streaming mode splits phrases with `PhraseSegmenter`, scoring each 32ms frame
+with Silero (`StreamingVAD`, the ONNX model bundled with faster-whisper, run
+one frame at a time with its LSTM state carried across calls). The fixed
+`SILENCE_THRESHOLD` RMS gate is only a fallback for when Silero fails to load.
+
+- **Why:** the RMS gate ran on the raw, unnormalized signal, so a quiet mic
+  (the same peak ~0.038 case `normalize_audio` handles in batch) never crossed
+  it, and streaming mode typed **nothing**. On a real 93s recording scaled to
+  that level, the gate found 2% of frames as speech (69% at normal level);
+  Silero found 53% (55% at normal level). Simulated segmentation at the quiet
+  level gave 2 phrases / 4.4s of audio from the gate vs. 19 phrases / 72s
+  from Silero.
+- **Evidence it doesn't hurt normal mics:** transcribing that recording phrase
+  by phrase (base.en) and diffing against a whole-clip transcription, Silero
+  segmentation missed 6 whole-clip words vs. 8 for the RMS gate at normal
+  level, and 15 at the quiet level (where the gate produced none).
+- **Pre-roll:** a phrase opens after `STREAM_START_SECONDS` of speech and
+  includes `STREAM_PREROLL_SECONDS` before it, so quiet word onsets are not
+  clipped (the gate started phrases at the first loud block).
+- **Hysteresis:** opening needs `STREAM_VAD_START` (0.4), staying in a phrase
+  needs only `STREAM_VAD_HOLD` (0.25), so trailing-off words don't end a phrase.
+- **Pause timing is stream time** (frames consumed), not wall clock; `pause_s`
+  still counts from the phrase close, so `PAUSE_PUNCTUATION_THRESHOLD` keeps
+  its meaning.
+- **Batch mode is unchanged.** This only affects streaming segmentation.
+
 ## Runtime State
 
 All runtime files are in `/tmp/whisper-dictation/`:

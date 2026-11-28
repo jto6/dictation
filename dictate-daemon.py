@@ -46,9 +46,19 @@ COMPUTE_TYPE = "auto"  # "auto", "int8_float16", "float16", "float32", "int8" (a
 AUDIO_DEVICE = None
 
 # Streaming mode settings
-SILENCE_THRESHOLD = 0.01  # RMS threshold for silence detection
+SILENCE_THRESHOLD = 0.01  # RMS speech gate, used only if the Silero VAD fails to load
 SILENCE_DURATION = 0.7    # Seconds of silence to trigger phrase transcription
 MIN_PHRASE_DURATION = 0.3 # Minimum audio duration to transcribe
+
+# Streaming phrase detection uses Silero VAD (bundled with faster-whisper) on
+# 32ms frames. Unlike a fixed RMS gate it is largely level-independent: on a
+# real recording scaled to a quiet mic's level (peak 0.038), RMS > 0.01 found
+# 2% of frames as speech vs. 69% at normal level, while Silero still found 53%.
+STREAM_VAD_START = 0.4          # speech probability that can open a phrase
+STREAM_VAD_HOLD = 0.25          # inside a phrase, frames at/above this stay "speech"
+STREAM_START_SECONDS = 0.09     # consecutive speech needed to open a phrase (rejects clicks)
+STREAM_PREROLL_SECONDS = 0.2    # audio kept before the opening frame (quiet word onsets)
+STREAM_MIN_SPEECH_SECONDS = 0.15  # phrases with less speech than this are dropped
 
 # Mic gain normalization. Quiet mics (peak < NORMALIZE_THRESHOLD) have their
 # speech RMS fall below SILENCE_THRESHOLD, which makes compress_silence treat
@@ -651,6 +661,176 @@ def play_sound(sound_name: str):
             return
         except FileNotFoundError:
             continue
+
+
+# --- Streaming phrase detection -------------------------------------------
+
+VAD_FRAME_SAMPLES = 512  # Silero's frame at 16 kHz (32 ms)
+
+
+class StreamingVAD:
+    """Silero VAD fed one 512-sample frame at a time.
+
+    faster-whisper's SileroVADModel only scores a whole array at once; this
+    runs the same ONNX session per frame, carrying the LSTM state (h, c) and
+    the 64-sample context across calls. Scores are identical to the batch
+    call on the same audio (tested), and a frame costs ~0.2 ms on CPU, so it
+    is cheap enough to run inside the audio callback.
+    """
+
+    CONTEXT_SAMPLES = 64
+
+    def __init__(self, model=None):
+        if model is None:
+            from faster_whisper.vad import get_vad_model
+            model = get_vad_model()
+        self._session = model.session
+        self.reset()
+
+    def reset(self):
+        self._h = np.zeros((1, 1, 128), dtype=np.float32)
+        self._c = np.zeros((1, 1, 128), dtype=np.float32)
+        self._context = np.zeros(self.CONTEXT_SAMPLES, dtype=np.float32)
+
+    def __call__(self, frame: np.ndarray) -> float:
+        """Speech probability of one VAD_FRAME_SAMPLES-long float32 frame."""
+        frame = np.asarray(frame, dtype=np.float32).reshape(-1)
+        x = np.concatenate([self._context, frame])[None, :]
+        out, self._h, self._c = self._session.run(
+            None, {"input": x, "h": self._h, "c": self._c})
+        self._context = frame[-self.CONTEXT_SAMPLES:]
+        return float(np.squeeze(out))
+
+
+class Reframer:
+    """Re-cut variable-size audio callback blocks into fixed-size frames."""
+
+    def __init__(self, frame_samples: int = VAD_FRAME_SAMPLES):
+        self.frame_samples = frame_samples
+        self._buf = np.zeros(0, dtype=np.float32)
+
+    def push(self, samples: np.ndarray) -> list:
+        self._buf = np.concatenate([self._buf, np.asarray(samples, dtype=np.float32).reshape(-1)])
+        n = len(self._buf) // self.frame_samples
+        frames = [self._buf[i * self.frame_samples:(i + 1) * self.frame_samples] for i in range(n)]
+        self._buf = self._buf[n * self.frame_samples:]
+        return frames
+
+    def remainder(self) -> np.ndarray:
+        """Samples not yet returned as a frame (cleared)."""
+        rest, self._buf = self._buf, np.zeros(0, dtype=np.float32)
+        return rest
+
+
+class PhraseSegmenter:
+    """Split a stream of scored frames into phrases for streaming transcription.
+
+    Fed (frame, speech_probability) in order; returns (audio, pause_s) items
+    that are ready to transcribe. Time is stream time (frames consumed), not
+    wall time, so behavior is deterministic and testable.
+
+    - A phrase OPENS after `start_s` of consecutive frames scoring >= start
+      threshold, and includes `preroll_s` of audio before that run so a quiet
+      word onset ("s", "f", "h") is not clipped.
+    - Inside a phrase, a frame scoring >= hold threshold counts as speech
+      (hysteresis: words trail off below the opening threshold).
+    - A phrase CLOSES after `silence_s` of non-speech. A closed phrase with less
+      than `min_speech_s` of speech is a click or cough and is dropped.
+    - A closed phrase waits ("pending") to measure the pause that follows it:
+      it is released when speech opens the next phrase, or when the pause
+      reaches `max_pause_s`. pause_s counts from the close, i.e. it excludes
+      the first `silence_s` (the same meaning as the original wall-clock
+      version, so PAUSE_PUNCTUATION_THRESHOLD keeps its meaning).
+    """
+
+    def __init__(self, *, frame_samples: int = VAD_FRAME_SAMPLES,
+                 sample_rate: int = SAMPLE_RATE,
+                 start_threshold: float = STREAM_VAD_START,
+                 hold_threshold: float = STREAM_VAD_HOLD,
+                 start_s: float = STREAM_START_SECONDS,
+                 preroll_s: float = STREAM_PREROLL_SECONDS,
+                 silence_s: float = SILENCE_DURATION,
+                 min_speech_s: float = STREAM_MIN_SPEECH_SECONDS,
+                 max_pause_s: float = PAUSE_PUNCTUATION_THRESHOLD):
+        from collections import deque
+        self.frame_s = frame_samples / sample_rate
+        frames = lambda s: max(1, int(round(s / self.frame_s)))
+        self.start_threshold = start_threshold
+        self.hold_threshold = hold_threshold
+        self._start_frames = frames(start_s)
+        self._silence_frames = frames(silence_s)
+        self._min_speech_frames = frames(min_speech_s)
+        self._max_pause_frames = frames(max_pause_s)
+        self._preroll = deque(maxlen=int(round(preroll_s / self.frame_s)) + self._start_frames)
+        self._run = 0            # consecutive opening-speech frames while idle
+        self._frames: list = []  # open phrase
+        self._speech = 0         # speech frames in the open phrase
+        self._silence = 0        # trailing non-speech frames in the open phrase
+        self._pending = None     # closed phrase audio awaiting its pause measurement
+        self._pending_frames = 0
+
+    @property
+    def in_phrase(self) -> bool:
+        return bool(self._frames)
+
+    def feed(self, frame: np.ndarray, prob: float) -> list:
+        out = []
+        if self._pending is not None:
+            self._pending_frames += 1
+        if not self._frames:
+            self._preroll.append(frame)
+            self._run = self._run + 1 if prob >= self.start_threshold else 0
+            if self._run >= self._start_frames:
+                if self._pending is not None:
+                    out.append(self._release_pending())
+                self._frames = list(self._preroll)
+                self._preroll.clear()
+                self._speech = self._run
+                self._silence = 0
+                self._run = 0
+            elif (self._pending is not None
+                  and self._pending_frames >= self._max_pause_frames):
+                out.append(self._release_pending())
+            return out
+
+        self._frames.append(frame)
+        if prob >= self.hold_threshold:
+            self._speech += 1
+            self._silence = 0
+        else:
+            self._silence += 1
+            if self._silence >= self._silence_frames:
+                audio = self._close()
+                if audio is not None:
+                    self._pending = audio
+                    self._pending_frames = 0
+        return out
+
+    def flush(self, pause_s: float = 0.0) -> list:
+        """Release everything (end of recording / mode switch) with `pause_s`."""
+        out = []
+        if self._pending is not None:
+            audio, _ = self._release_pending()
+            out.append((audio, pause_s))
+        if self._frames:
+            audio = self._close()
+            if audio is not None:
+                out.append((audio, pause_s))
+        self._preroll.clear()
+        self._run = 0
+        return out
+
+    def _close(self):
+        frames, speech = self._frames, self._speech
+        self._frames, self._speech, self._silence = [], 0, 0
+        if speech < self._min_speech_frames:
+            return None
+        return np.concatenate(frames)
+
+    def _release_pending(self):
+        item = (self._pending, self._pending_frames * self.frame_s)
+        self._pending, self._pending_frames = None, 0
+        return item
 
 
 # Maximum characters to paste in one chunk to avoid terminal buffer issues
@@ -1457,14 +1637,13 @@ class DictationDaemon:
 
         # Streaming mode state
         self.streaming_mode = False  # False = batch mode, True = streaming mode
-        self.silence_samples = 0     # Count of consecutive silent samples
-        self.phrase_audio = []       # Audio buffer for current phrase
         self.transcribe_queue = Queue()  # Queue for phrase transcription
         self.transcribe_thread = None
-        self.last_transcribe_time = 0
-        self.pending_phrase = None   # (audio_chunks, silence_start_time) when waiting to measure pause
-        self.phrase_has_speech = False  # Whether current phrase contains actual speech
         self.previous_text = ""        # Previous transcription for context conditioning
+        self.vad = None                # StreamingVAD, loaded in run(); None = RMS fallback
+        self.reframer = Reframer()
+        self.segmenter = PhraseSegmenter()
+        self.seg_lock = threading.Lock()  # segmenter is fed by the audio thread
 
         # Window that was focused when batch recording started. Used to refocus
         # before pasting so the user can switch windows during slow AI rewrites.
@@ -1561,56 +1740,31 @@ class DictationDaemon:
             if len(self.audio_data) == 0:
                 log("First audio chunk received")
             self.audio_data.append(audio_chunk)
-        else:
-            # Streaming mode: detect phrase boundaries via silence
+            return
 
-            # Calculate RMS energy
-            rms = np.sqrt(np.mean(audio_chunk**2))
-            is_silence = rms < SILENCE_THRESHOLD
+        # Streaming mode: score 32ms frames with the VAD and let the
+        # segmenter decide phrase boundaries (see PhraseSegmenter).
+        with self.seg_lock:
+            for frame in self.reframer.push(audio_chunk[:, 0]):
+                for item in self.segmenter.feed(frame, self._speech_prob(frame)):
+                    self.transcribe_queue.put(item)
 
-            if is_silence:
-                self.silence_samples += frames
-                # Only accumulate audio if we've had speech (don't buffer pure silence)
-                if self.phrase_has_speech:
-                    self.phrase_audio.append(audio_chunk)
-            else:
-                # User is speaking
-                self.phrase_audio.append(audio_chunk)
-                self.phrase_has_speech = True
+    def _speech_prob(self, frame: np.ndarray) -> float:
+        """Speech probability for one frame: Silero, or an RMS gate if it's unavailable."""
+        if self.vad is not None:
+            try:
+                return self.vad(frame)
+            except Exception as e:
+                log(f"Streaming VAD failed ({e}); falling back to RMS gate")
+                self.vad = None
+        return 1.0 if float(np.sqrt(np.mean(frame ** 2))) >= SILENCE_THRESHOLD else 0.0
 
-                # If we had a pending phrase, queue it now that we know pause duration
-                if self.pending_phrase is not None:
-                    pending_audio, silence_start = self.pending_phrase
-                    actual_pause = time.time() - silence_start
-                    self.transcribe_queue.put((pending_audio, actual_pause))
-                    self.pending_phrase = None
-                    self.last_transcribe_time = time.time()
-                self.silence_samples = 0
-
-            # Check if we've hit a phrase boundary (silence duration exceeded)
-            silence_duration = self.silence_samples / SAMPLE_RATE
-            phrase_duration = sum(len(a) for a in self.phrase_audio) / SAMPLE_RATE
-
-            if (silence_duration >= SILENCE_DURATION and
-                phrase_duration >= MIN_PHRASE_DURATION and
-                self.phrase_has_speech and
-                self.pending_phrase is None and
-                time.time() - self.last_transcribe_time > 0.5):
-                # Mark phrase as pending - wait to see how long pause actually is
-                self.pending_phrase = (self.phrase_audio[:], time.time())
-                self.phrase_audio = []
-                self.phrase_has_speech = False
-                self.silence_samples = 0
-
-            # Also check for max pause timeout (queue even if user hasn't resumed speaking)
-            # Use punctuation threshold - no benefit waiting longer since we'd strip punct anyway
-            if self.pending_phrase is not None:
-                pending_audio, silence_start = self.pending_phrase
-                pause_so_far = time.time() - silence_start
-                if pause_so_far >= PAUSE_PUNCTUATION_THRESHOLD:
-                    self.transcribe_queue.put((pending_audio, pause_so_far))
-                    self.pending_phrase = None
-                    self.last_transcribe_time = time.time()
+    def _reset_streaming_state(self):
+        """Fresh segmenter/VAD state; caller holds seg_lock or the stream is stopped."""
+        self.reframer = Reframer()
+        self.segmenter = PhraseSegmenter()
+        if self.vad is not None:
+            self.vad.reset()
 
     def streaming_transcribe_worker(self):
         """Background worker to transcribe phrases in streaming mode."""
@@ -1620,17 +1774,14 @@ class DictationDaemon:
             except Empty:
                 continue
 
-            # Handle both tuple (audio, silence_duration) and plain list formats
-            if isinstance(item, tuple):
-                audio_chunks, silence_duration = item
-            else:
-                audio_chunks = item
-                silence_duration = SILENCE_DURATION  # Default, keep punctuation
-
-            if not audio_chunks:
-                continue
-
-            audio = np.concatenate(audio_chunks, axis=0)
+            # Items are (audio, pause_s). audio is a 1-D array from the
+            # segmenter, or a list of callback blocks (batch -> streaming switch).
+            audio, silence_duration = item
+            if isinstance(audio, list):
+                if not audio:
+                    continue
+                audio = np.concatenate(audio, axis=0)
+            audio = np.asarray(audio, dtype=np.float32).reshape(-1)
             duration = len(audio) / SAMPLE_RATE
 
             if duration < MIN_PHRASE_DURATION:
@@ -1701,10 +1852,7 @@ class DictationDaemon:
                 return "Already recording"
 
             self.audio_data = []
-            self.phrase_audio = []
-            self.silence_samples = 0
-            self.pending_phrase = None
-            self.phrase_has_speech = False
+            self._reset_streaming_state()
             self.previous_text = ""  # Reset context for new recording session
             self.recording = True
 
@@ -1765,19 +1913,11 @@ class DictationDaemon:
                 self.stream = None
 
             if was_streaming:
-                # Streaming mode: queue any remaining audio and wait for worker
-                # First, handle any pending phrase
-                if self.pending_phrase is not None:
-                    pending_audio, silence_start = self.pending_phrase
-                    # End of dictation = keep punctuation
-                    self.transcribe_queue.put((pending_audio, 0))
-                    self.pending_phrase = None
-                # Then handle any audio accumulated since the pending phrase
-                if self.phrase_audio:
-                    # End of dictation = keep punctuation (use low silence duration)
-                    self.transcribe_queue.put((self.phrase_audio[:], 0))
-                    self.phrase_audio = []
-
+                # Streaming mode: release the pending and open phrases.
+                # End of dictation = keep punctuation (pause 0).
+                with self.seg_lock:
+                    for item in self.segmenter.flush(0.0):
+                        self.transcribe_queue.put(item)
                 audio_data = []  # Already transcribed in real-time
             else:
                 # Batch mode: get accumulated audio
@@ -2076,19 +2216,12 @@ class DictationDaemon:
 
             if self.recording:
                 if was_streaming and not self.streaming_mode:
-                    # Streaming → Batch: flush pending and current phrase, stop worker
-                    if self.pending_phrase is not None:
-                        pending_audio, _ = self.pending_phrase
-                        self.transcribe_queue.put((pending_audio, PAUSE_PUNCTUATION_THRESHOLD + 1))
-                        self.pending_phrase = None
-                    if self.phrase_audio:
-                        # Mode switch = intentional, strip punctuation
-                        self.transcribe_queue.put((self.phrase_audio[:], PAUSE_PUNCTUATION_THRESHOLD + 1))
-                        self.phrase_audio = []
-                    # Signal worker to finish and wait
-                    if self.transcribe_thread and self.transcribe_thread.is_alive():
-                        # Worker will exit when queue is empty and self.recording check
-                        pass  # Let it finish naturally
+                    # Streaming → Batch: flush pending and current phrase.
+                    # Mode switch = intentional, strip punctuation.
+                    with self.seg_lock:
+                        for item in self.segmenter.flush(PAUSE_PUNCTUATION_THRESHOLD + 1):
+                            self.transcribe_queue.put(item)
+                    # The worker finishes the queue and exits when recording stops.
                     self.audio_data = []  # Start fresh batch accumulation
                 elif not was_streaming and self.streaming_mode:
                     # Batch → Streaming: transcribe accumulated audio, start streaming
@@ -2096,8 +2229,8 @@ class DictationDaemon:
                         # Queue batch audio as one phrase, mode switch = intentional pause
                         self.transcribe_queue.put((self.audio_data[:], PAUSE_PUNCTUATION_THRESHOLD + 1))
                         self.audio_data = []
-                    self.phrase_audio = []
-                    self.silence_samples = 0
+                    with self.seg_lock:
+                        self._reset_streaming_state()
                     # Start streaming worker if not running
                     if not self.transcribe_thread or not self.transcribe_thread.is_alive():
                         self.transcribe_thread = threading.Thread(
@@ -2193,6 +2326,12 @@ class DictationDaemon:
 
         # Load model
         self.load_model()
+        try:
+            self.vad = StreamingVAD()
+            log("Streaming VAD: Silero")
+        except Exception as e:
+            self.vad = None
+            log(f"Streaming VAD unavailable ({e}); streaming mode uses the RMS gate")
         _replacement_rules.get()  # load now so a bad file shows up in the startup log
 
         log("Daemon ready, listening for commands")
