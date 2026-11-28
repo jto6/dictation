@@ -1988,14 +1988,21 @@ class DictationDaemon:
                 except Exception as e:
                     log(f"Target window capture failed: {e}")
 
-            self.stream = sd.InputStream(
-                samplerate=SAMPLE_RATE,
-                channels=CHANNELS,
-                dtype=np.float32,
-                callback=self.audio_callback,
-                device=device_index
-            )
-            self.stream.start()
+            try:
+                self.stream = sd.InputStream(
+                    samplerate=SAMPLE_RATE,
+                    channels=CHANNELS,
+                    dtype=np.float32,
+                    callback=self.audio_callback,
+                    device=device_index
+                )
+                self.stream.start()
+            except Exception as e:
+                self.recording = False
+                self.stream = None
+                log(f"Could not open input device {self.device_name!r}: {e}")
+                notify(f"⚠️ Mic error: {e}", "critical")
+                return f"Mic error: {e}"
 
             self.recording_id += 1
             threading.Thread(target=self._mic_watchdog, args=(self.recording_id,),
