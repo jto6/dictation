@@ -196,3 +196,17 @@ def test_watchdog_warns_when_no_audio_arrives(env, monkeypatch):
     assert d.mic_warned
     assert any("no audio" in n for n in env.notes)
 
+
+def test_streaming_final_phrase_typed_even_if_worker_already_exited(env):
+    d = make_daemon("last words")
+    d.streaming_mode = True
+    d.vad = lambda frame: 0.9 if np.max(np.abs(frame)) > 0 else 0.0
+    d.vad.reset = lambda: None
+    d.start_recording()
+    d.recording = False           # let the worker see "stopped" with an empty queue
+    d.transcribe_thread.join(timeout=2)
+    assert not d.transcribe_thread.is_alive()
+    d.recording = True
+    feed(d, tone(1.0))            # phrase still open at stop: only flush() releases it
+    assert d.stop_recording() == "Stopped"
+    assert env.typed == ["last words "]

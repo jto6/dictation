@@ -2192,6 +2192,14 @@ class DictationDaemon:
                 with self.seg_lock:
                     for item in self.segmenter.flush(0.0):
                         self.transcribe_queue.put(item)
+                # The worker exits once recording is False and the queue is
+                # empty, which can happen before the flush above lands; start a
+                # fresh one so the final phrase is still typed.
+                if (not self.transcribe_queue.empty()
+                        and not (self.transcribe_thread and self.transcribe_thread.is_alive())):
+                    self.transcribe_thread = threading.Thread(
+                        target=self.streaming_transcribe_worker, daemon=True)
+                    self.transcribe_thread.start()
                 audio_data = []  # Already transcribed in real-time
             else:
                 # Batch mode: get accumulated audio
