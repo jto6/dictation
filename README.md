@@ -247,6 +247,10 @@ dictation/
 
 ### No audio captured
 
+The daemon warns mid-recording if the mic delivers no audio for 3 seconds, or
+only digital silence (typical of a muted input). The notification names the
+input device in use.
+
 ```bash
 # Test microphone
 arecord -d 3 test.wav && aplay test.wav

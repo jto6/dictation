@@ -67,6 +67,11 @@ STREAM_START_SECONDS = 0.09     # consecutive speech needed to open a phrase (re
 STREAM_PREROLL_SECONDS = 0.2    # audio kept before the opening frame (quiet word onsets)
 STREAM_MIN_SPEECH_SECONDS = 0.15  # phrases with less speech than this are dropped
 
+# Mic health. A muted or dead input otherwise looks exactly like "no speech".
+MIC_STALL_SECONDS = 3.0       # warn if no audio callbacks arrive for this long
+DEAD_MIC_PEAK = 1e-4          # peak below this is digital silence (muted / wrong input)
+DEAD_MIC_CHECK_SECONDS = 3.0  # how long of digital silence before warning mid-recording
+
 # Mic gain normalization. Quiet mics (peak < NORMALIZE_THRESHOLD) have their
 # speech RMS fall below SILENCE_THRESHOLD, which makes compress_silence treat
 # an entire recording as dead air and collapse it. Normalize before processing
@@ -838,6 +843,23 @@ class PhraseSegmenter:
         item = (self._pending, self._pending_frames * self.frame_s)
         self._pending, self._pending_frames = None, 0
         return item
+
+
+# --- Mic health ------------------------------------------------------------
+
+def mic_problem(elapsed: float, since_audio: float, peak: float, got_audio: bool,
+                device_name: str = "") -> str | None:
+    """Describe a mic that is not delivering usable audio, or None if it's fine.
+
+    `since_audio` is seconds since the last audio callback (or since the
+    recording started, if none has arrived). `peak` is the max |sample| so far.
+    """
+    dev = f" ({device_name})" if device_name else ""
+    if since_audio >= MIC_STALL_SECONDS:
+        return f"Mic delivered no audio for {since_audio:.0f}s{dev}"
+    if got_audio and elapsed >= DEAD_MIC_CHECK_SECONDS and peak < DEAD_MIC_PEAK:
+        return f"Mic is silent (peak {peak:.6f}){dev}: muted or wrong input?"
+    return None
 
 
 # --- Input device selection --------------------------------------------------
@@ -1717,10 +1739,15 @@ class DictationDaemon:
         self.segmenter = PhraseSegmenter()
         self.seg_lock = threading.Lock()  # segmenter is fed by the audio thread
 
-        # Input device (see AUDIO_DEVICE).
+        # Input device, and mic health (updated by the audio callback).
         self.audio_device = parse_device_setting(
             os.environ.get("DICTATION_AUDIO_DEVICE", AUDIO_DEVICE))
         self.device_name = ""
+        self.recording_id = 0
+        self.last_audio_time = None
+        self.session_peak = 0.0
+        self.mic_warned = False
+        self._status_logged = False
 
         # Window that was focused when batch recording started. Used to refocus
         # before pasting so the user can switch windows during slow AI rewrites.
@@ -1811,6 +1838,12 @@ class DictationDaemon:
             return
 
         audio_chunk = indata.copy()
+        self.last_audio_time = time.monotonic()
+        if len(audio_chunk):
+            self.session_peak = max(self.session_peak, float(np.max(np.abs(audio_chunk))))
+        if status and not self._status_logged:
+            self._status_logged = True
+            log(f"Audio input status: {status}")
 
         if not self.streaming_mode:
             # Batch mode: just accumulate audio
@@ -1931,6 +1964,10 @@ class DictationDaemon:
             self.audio_data = []
             self._reset_streaming_state()
             self.previous_text = ""  # Reset context for new recording session
+            self.session_peak = 0.0
+            self.last_audio_time = None
+            self.mic_warned = False
+            self._status_logged = False
             device_index = self._resolve_device()
             self.recording = True
 
@@ -1959,6 +1996,10 @@ class DictationDaemon:
                 device=device_index
             )
             self.stream.start()
+
+            self.recording_id += 1
+            threading.Thread(target=self._mic_watchdog, args=(self.recording_id,),
+                             daemon=True).start()
 
             # Start streaming transcription worker if in streaming mode
             if self.streaming_mode:
@@ -2000,6 +2041,25 @@ class DictationDaemon:
             notify(f"⚠️ Mic {self.audio_device!r} not found; using {self.device_name}", "normal")
             return None
 
+    def _mic_watchdog(self, rec_id: int):
+        """Warn once, mid-recording, if the mic delivers nothing or digital silence."""
+        start = time.monotonic()
+        while self.recording and self.recording_id == rec_id and not self.mic_warned:
+            time.sleep(0.5)
+            now = time.monotonic()
+            last = self.last_audio_time
+            problem = mic_problem(
+                elapsed=now - start,
+                since_audio=now - (last if last is not None else start),
+                peak=self.session_peak,
+                got_audio=last is not None,
+                device_name=self.device_name,
+            )
+            if problem and self.recording and self.recording_id == rec_id:
+                self.mic_warned = True
+                log(f"WARNING: {problem}")
+                notify(f"⚠️ {problem}", "critical")
+
     def stop_recording(self) -> str:
         """Stop recording and transcribe."""
         log("Stop recording requested")
@@ -2040,12 +2100,20 @@ class DictationDaemon:
         # Batch mode processing
         if not audio_data:
             log("No audio captured")
+            notify(f"⚠️ Mic delivered no audio ({self.device_name})", "critical")
             return "No audio"
 
         audio = np.concatenate(audio_data, axis=0)
         duration = len(audio) / SAMPLE_RATE
         elapsed = time.time() - self.recording_start_time if hasattr(self, 'recording_start_time') else 0
         log(f"Captured {duration:.1f}s of audio (wall clock: {elapsed:.1f}s, chunks: {len(audio_data)})")
+
+        if self._mic_was_silent():
+            # Digital silence: Whisper would only hallucinate over it.
+            log(f"Mic was silent for the whole recording (peak {self.session_peak:.6f}, "
+                f"input: {self.device_name}); skipping transcription")
+            notify(f"⚠️ Mic was silent ({self.device_name}): muted or wrong input?", "critical")
+            return "Mic silent"
 
         notify("⏹️ Transcribing...", "low")
 
@@ -2185,6 +2253,9 @@ class DictationDaemon:
             self.target_window_id = None
             notify("No speech detected", "normal")
             return "No speech"
+
+    def _mic_was_silent(self) -> bool:
+        return self.last_audio_time is not None and self.session_peak < DEAD_MIC_PEAK
 
     def _load_post_cmd(self) -> list:
         try:

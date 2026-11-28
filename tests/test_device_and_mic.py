@@ -69,3 +69,23 @@ class TestParseDeviceSetting:
     def test_values(self, value, expected):
         assert dd.parse_device_setting(value) == expected
 
+
+class TestMicProblem:
+    def test_healthy(self):
+        assert dd.mic_problem(elapsed=10, since_audio=0.01, peak=0.2, got_audio=True) is None
+
+    def test_quiet_but_real_mic_is_fine(self):
+        assert dd.mic_problem(elapsed=10, since_audio=0.01, peak=0.004, got_audio=True) is None
+
+    def test_no_callbacks(self):
+        msg = dd.mic_problem(elapsed=4, since_audio=4, peak=0, got_audio=False, device_name="C920")
+        assert "no audio" in msg and "C920" in msg
+
+    def test_stalled_after_starting(self):
+        assert "no audio" in dd.mic_problem(elapsed=20, since_audio=5, peak=0.3, got_audio=True)
+
+    def test_digital_silence(self):
+        assert "silent" in dd.mic_problem(elapsed=4, since_audio=0.01, peak=0.0, got_audio=True)
+
+    def test_digital_silence_not_reported_too_early(self):
+        assert dd.mic_problem(elapsed=1, since_audio=0.01, peak=0.0, got_audio=True) is None

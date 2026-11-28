@@ -233,6 +233,17 @@ one frame at a time with its LSTM state carried across calls). The fixed
   its meaning.
 - **Batch mode is unchanged.** This only affects streaming segmentation.
 
+### Mic health: say "mic problem", not "no speech"
+
+A watchdog thread warns once per recording if no audio callbacks arrive for
+`MIC_STALL_SECONDS`, or if the peak stays below `DEAD_MIC_PEAK` (1e-4, digital
+silence, typical of a muted input) for `DEAD_MIC_CHECK_SECONDS`. At stop, a
+batch recording of digital silence is not sent to Whisper (it would only
+hallucinate) and reports "Mic silent". Every notification names the input.
+
+- `DEAD_MIC_PEAK` is far below any real mic's noise floor, so a quiet but
+  working mic (peak 0.004 in tests) is never flagged.
+
 ### Input device by name, with fallback
 
 `AUDIO_DEVICE` / `DICTATION_AUDIO_DEVICE` may be a name substring, resolved at
