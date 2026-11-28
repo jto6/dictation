@@ -40,9 +40,16 @@ MODEL_SIZE = "medium.en"  # "auto", "tiny.en", "base.en", "small.en", "medium.en
 DEVICE = "auto"  # "auto", "cuda", or "cpu"
 COMPUTE_TYPE = "auto"  # "auto", "int8_float16", "float16", "float32", "int8" (auto picks int8_float16 on GPU)
 
-# Audio input device - set to None for system default, or device name/index
-# Use `python -c "import sounddevice; print(sounddevice.query_devices())"` to list devices
-# Examples: None, 0, "pipewire", "HDA Intel PCH"
+# Audio input device:
+#   None   - system default input
+#   int    - PortAudio device index (shifts when USB devices are replugged)
+#   str    - case-insensitive substring of the device name, e.g. "C930e"; an
+#            exact name wins over a substring, and an ambiguous substring is
+#            reported rather than guessed
+# The DICTATION_AUDIO_DEVICE environment variable overrides this per machine.
+# List devices with: ./dictate-daemon.py devices
+# If the configured device is missing, the daemon records from the system
+# default and says so in a notification.
 AUDIO_DEVICE = None
 
 # Streaming mode settings
@@ -831,6 +838,71 @@ class PhraseSegmenter:
         item = (self._pending, self._pending_frames * self.frame_s)
         self._pending, self._pending_frames = None, 0
         return item
+
+
+# --- Input device selection --------------------------------------------------
+
+class AudioDeviceError(Exception):
+    pass
+
+
+def parse_device_setting(value) -> int | str | None:
+    """AUDIO_DEVICE / DICTATION_AUDIO_DEVICE value -> None, index, or name."""
+    if value is None:
+        return None
+    if isinstance(value, int):
+        return value
+    value = str(value).strip()
+    if not value or value.lower() in ("none", "default"):
+        return None
+    return int(value) if value.isdigit() else value
+
+
+def resolve_input_device(device, query=None) -> tuple:
+    """(index, name) for an input device; index None means the system default.
+
+    `device` is None, an index, or a case-insensitive substring of a device
+    name (an exact name wins). `query` defaults to sounddevice.query_devices
+    and is injectable for tests. Raises AudioDeviceError naming the inputs.
+    """
+    query = query or sd.query_devices
+    try:
+        if device is None:
+            return None, str(query(kind="input")["name"])
+        if isinstance(device, int):
+            info = query(device)
+            if int(info.get("max_input_channels", 0)) < 1:
+                raise AudioDeviceError(f"device {device} ({info['name']!r}) has no input channels")
+            return device, str(info["name"])
+        inputs = [(i, str(d["name"])) for i, d in enumerate(query())
+                  if int(d.get("max_input_channels", 0)) > 0]
+    except AudioDeviceError:
+        raise
+    except Exception as e:  # PortAudio raises ValueError / PortAudioError
+        raise AudioDeviceError(f"no input device {device!r}: {e}") from e
+    want = device.lower()
+    exact = [(i, n) for i, n in inputs if n.lower() == want]
+    if exact:
+        return exact[0]
+    matches = [(i, n) for i, n in inputs if want in n.lower()]
+    if len(matches) == 1:
+        return matches[0]
+    names = ", ".join(repr(n) for _, n in (matches or inputs))
+    if not matches:
+        raise AudioDeviceError(f"no input device matches {device!r}; inputs are: {names}")
+    raise AudioDeviceError(f"{device!r} matches more than one input device: {names}")
+
+
+def refresh_audio_devices():
+    """Make PortAudio rescan devices (it caches the list from process start).
+
+    Only safe while no stream is open; the daemon calls it between recordings.
+    """
+    try:
+        sd._terminate()
+        sd._initialize()
+    except Exception as e:
+        log(f"PortAudio refresh failed: {e}")
 
 
 # Maximum characters to paste in one chunk to avoid terminal buffer issues
@@ -1645,6 +1717,11 @@ class DictationDaemon:
         self.segmenter = PhraseSegmenter()
         self.seg_lock = threading.Lock()  # segmenter is fed by the audio thread
 
+        # Input device (see AUDIO_DEVICE).
+        self.audio_device = parse_device_setting(
+            os.environ.get("DICTATION_AUDIO_DEVICE", AUDIO_DEVICE))
+        self.device_name = ""
+
         # Window that was focused when batch recording started. Used to refocus
         # before pasting so the user can switch windows during slow AI rewrites.
         self.target_window_id: str | None = None
@@ -1854,6 +1931,7 @@ class DictationDaemon:
             self.audio_data = []
             self._reset_streaming_state()
             self.previous_text = ""  # Reset context for new recording session
+            device_index = self._resolve_device()
             self.recording = True
 
             # Capture the currently focused window so we can refocus it before
@@ -1878,7 +1956,7 @@ class DictationDaemon:
                 channels=CHANNELS,
                 dtype=np.float32,
                 callback=self.audio_callback,
-                device=AUDIO_DEVICE
+                device=device_index
             )
             self.stream.start()
 
@@ -1892,9 +1970,35 @@ class DictationDaemon:
 
         mode_str = "streaming" if self.streaming_mode else "batch"
         self.recording_start_time = time.time()
-        log(f"Recording started ({mode_str} mode)")
+        log(f"Recording started ({mode_str} mode, input: {self.device_name})")
         notify(f"🎤 Recording ({mode_str})...", "low")
         return "Recording"
+
+    def _resolve_device(self):
+        """PortAudio index for the configured input (None = default); sets device_name.
+
+        Name matching is retried once after a PortAudio rescan, since PortAudio
+        only sees devices that existed when the daemon started. A configured
+        device that still can't be found falls back to the system default:
+        recording from the wrong mic beats not recording at all, and the
+        notification says which one is in use.
+        """
+        try:
+            index, self.device_name = resolve_input_device(self.audio_device)
+            return index
+        except AudioDeviceError:
+            refresh_audio_devices()
+        try:
+            index, self.device_name = resolve_input_device(self.audio_device)
+            return index
+        except AudioDeviceError as e:
+            log(f"Input device: {e}; using system default")
+            try:
+                _, self.device_name = resolve_input_device(None)
+            except AudioDeviceError:
+                self.device_name = "default"
+            notify(f"⚠️ Mic {self.audio_device!r} not found; using {self.device_name}", "normal")
+            return None
 
     def stop_recording(self) -> str:
         """Stop recording and transcribe."""
@@ -2493,12 +2597,24 @@ def main():
         post_cmd = " ".join(sys.argv[3:])
         response = send_command(f"one-shot {rec_mode} {post_cmd}")
         print(response)
+    elif cmd == "devices":
+        configured = parse_device_setting(os.environ.get("DICTATION_AUDIO_DEVICE", AUDIO_DEVICE))
+        for i, d in enumerate(sd.query_devices()):
+            if int(d.get("max_input_channels", 0)) > 0:
+                print(f"{i:3}  {d['name']}")
+        try:
+            index, name = resolve_input_device(configured)
+            print(f"\nConfigured: {configured!r} -> {name}"
+                  + (f" (index {index})" if index is not None else " (system default)"))
+        except AudioDeviceError as e:
+            print(f"\nConfigured: {configured!r} -> {e}")
     else:
         print(f"Usage: {sys.argv[0]} "
               f"[start|stop|toggle|mode|"
               f"set-mode <batch|streaming>|"
               f"one-shot <batch|streaming> <post_cmd>|"
-              f"post-cmd [raw|<wrapper> [args...]]|status]")
+              f"post-cmd [raw|<wrapper> [args...]]|status|"
+              f"devices]")
         sys.exit(1)
 
 

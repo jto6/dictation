@@ -132,6 +132,20 @@ The daemon picks up the change on the next dictation; no restart is needed.
 If a line doesn't parse, `daemon.log` says which one and the previous rules
 stay in effect.
 
+### Choose the Microphone
+
+By default the system's default input is used. To pin a specific mic, set
+`AUDIO_DEVICE` in `dictate-daemon.py`, or `DICTATION_AUDIO_DEVICE` in the
+environment (per machine), to part of the device's name, e.g. `C930e`. Names
+survive reboots and replugging; device numbers don't.
+
+```bash
+./start-dictation-daemon.sh devices   # list inputs and show what the setting resolves to
+```
+
+If the configured mic is missing, the daemon records from the default input
+and tells you so in a notification.
+
 ### Add Technical Vocabulary
 
 Edit the `INITIAL_PROMPT` in `dictate-daemon.py` to add terms Whisper should recognize:
@@ -232,12 +246,13 @@ dictation/
 ## Troubleshooting
 
 ### No audio captured
+
 ```bash
 # Test microphone
 arecord -d 3 test.wav && aplay test.wav
 
-# Check audio devices
-python3 -c "import sounddevice; print(sounddevice.query_devices())"
+# List input devices and see which one the daemon will use
+./start-dictation-daemon.sh devices
 ```
 
 ### Daemon not responding

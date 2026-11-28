@@ -39,6 +39,7 @@ MODEL_SIZE = "base.en"      # Whisper model: tiny.en, base.en, small.en, medium.
 DEVICE = "cpu"              # "cpu" or "cuda"
 COMPUTE_TYPE = "int8"       # "int8" for CPU, "float16" for GPU
 INITIAL_PROMPT = "..."      # Vocabulary hints for Whisper
+AUDIO_DEVICE = None         # None, index, or name substring ("C930e"); env DICTATION_AUDIO_DEVICE overrides
 ```
 
 Text replacements are in `replacements.txt`, not in the code.
@@ -232,6 +233,15 @@ one frame at a time with its LSTM state carried across calls). The fixed
   its meaning.
 - **Batch mode is unchanged.** This only affects streaming segmentation.
 
+### Input device by name, with fallback
+
+`AUDIO_DEVICE` / `DICTATION_AUDIO_DEVICE` may be a name substring, resolved at
+each recording start by `resolve_input_device`. PortAudio only knows devices
+present at process start, so a failed lookup triggers one rescan
+(`refresh_audio_devices`, between recordings only). If the device is still
+missing the daemon records from the default input and says so: recording from
+the wrong mic is better than not recording.
+
 ## Runtime State
 
 All runtime files are in `/tmp/whisper-dictation/`:
@@ -269,6 +279,9 @@ the next dictation; no restart. Order matters (specific before general).
 ### Running the tests
 `venv/bin/pip install -r requirements-dev.txt` once, then `venv/bin/pytest`.
 The tests never touch the live daemon's socket or files.
+
+### Choosing the microphone
+`./dictate-daemon.py devices` lists inputs and shows what the setting resolves to.
 
 ### Changing the keyboard shortcut
 Run `./setup-shortcut.sh '<New>shortcut'` or edit GNOME settings manually.
