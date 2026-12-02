@@ -112,6 +112,9 @@ The selection is remembered and shown at the top of the menu on the next open. A
 
 # Type dictation #n again at the cursor (default: the latest)
 ./start-dictation-daemon.sh repaste [n]
+
+# Save your edited version of dictation #n from the clipboard (default: the latest)
+./start-dictation-daemon.sh save-edit [n]
 ```
 
 ### Dictation History
@@ -122,6 +125,55 @@ audio is kept alongside as FLAC for 7 days (`HISTORY_AUDIO_DAYS`; set it to 0
 to keep no audio, or `HISTORY_ENABLED = False` to turn history off). Use it to
 recover a dictation that went to the wrong window, or to re-test a recording
 that transcribed badly.
+
+### Improving Bulletize and Text-Clean Results
+
+If you often rework what bulletize or text-clean produces, save your corrected
+version each time. Each save records what the AI produced next to what you
+actually wanted. A handful of these pairs is the evidence needed to improve the
+results: they show whether the prompt, the model, or the cleanup step that runs
+before bulletizing is responsible, and the best pairs can become examples in the
+prompt itself.
+
+To save a pair:
+
+1. Dictate with a bulletize or text-clean mode as usual.
+2. Edit the typed result until it is what you wanted.
+3. Select and copy your edited version.
+4. Run `./start-dictation-daemon.sh save-edit` (or `save-edit N` for an older
+   dictation, numbered as in `history`).
+
+The command confirms what it saved in the terminal and with a notification. It
+refuses to save if the clipboard is empty or unchanged from what the AI typed,
+so a forgotten copy step does not store a useless pair. The daemon does not
+need to be running.
+
+Each pair is one line in `~/.local/share/whisper-dictation/edits.jsonl`:
+
+| Field          | Contents                                                  |
+|----------------|-----------------------------------------------------------|
+| `raw_text`     | What Whisper heard, after replacements                    |
+| `cleaned_text` | Output of bulletize's cleanup stage (bulletize only)      |
+| `ai_text`      | What was typed                                            |
+| `edited_text`  | Your corrected version                                    |
+| `post_cmd`     | The mode used, e.g. `bulletize --backend local -journal`  |
+
+Comparing `raw_text` to `cleaned_text` shows what the cleanup stage changed;
+comparing `cleaned_text` to `ai_text` shows what the bullet stage did. To review
+the latest pair:
+
+```bash
+tail -1 ~/.local/share/whisper-dictation/edits.jsonl | jq -r '.ai_text, "-----", .edited_text'
+```
+
+Tips for useful samples:
+
+- Edit to what you would really keep, not a quick touch-up. The gap between
+  `ai_text` and `edited_text` is what gets measured.
+- Save a variety: short and long dictations, and different modes.
+- Five to ten pairs are enough to start comparing models and prompts.
+
+Like the history, this file holds what you dictated and stays on local disk.
 
 ## Customization
 

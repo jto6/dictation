@@ -53,6 +53,7 @@ def env(tmp_path, monkeypatch):
         "LAST_AUDIO_FILE": state / "last-recording.wav",
         "LAST_RAW_AUDIO_FILE": state / "last-recording-raw.wav",
         "POST_CMD_FILE": state / "batch-post-cmd",
+        "STAGE_FILE": state / "post-stage1.txt",
         "HISTORY_DIR": tmp_path / "history",
     }.items():
         monkeypatch.setattr(dd, name, value)
@@ -210,3 +211,35 @@ def test_streaming_final_phrase_typed_even_if_worker_already_exited(env):
     feed(d, tone(1.0))            # phrase still open at stop: only flush() releases it
     assert d.stop_recording() == "Stopped"
     assert env.typed == ["last words "]
+
+
+def test_bulletize_records_cleaned_stage(env, monkeypatch):
+    """A two-stage post-cmd's intermediate text lands in history as cleaned_text."""
+    def fake_bulletize(argv, input, env, **kw):
+        assert argv[:2] == ["bulletize", "--stdin"]
+        with open(env["BULLETIZE_CLEANED_OUT"], "w") as f:
+            f.write("Git commit the fix.\n")
+        return SimpleNamespace(stdout="- Git commit the fix\n", stderr="", returncode=0)
+    monkeypatch.setattr(dd.subprocess, "run", fake_bulletize)
+    d = make_daemon()
+    d.batch_post_cmd = ["bulletize", "--backend", "local"]
+    d.start_recording()
+    feed(d, tone(2))
+    assert d.stop_recording() == "OK: - Git commit the fix"
+    entry = d.history.recent(1)[0]
+    assert entry["raw_text"] == "git commit the fix"
+    assert entry["cleaned_text"] == "Git commit the fix."
+    assert entry["post_cmd"] == "bulletize --backend local"
+
+
+def test_stale_stage_file_is_not_reused(env, monkeypatch):
+    """A wrapper that writes no stage file must not inherit the previous one."""
+    dd.STAGE_FILE.write_text("stale text from last time")
+    monkeypatch.setattr(dd.subprocess, "run",
+                        lambda *a, **k: SimpleNamespace(stdout="Cleaned.", stderr="", returncode=0))
+    d = make_daemon()
+    d.batch_post_cmd = ["text-clean"]
+    d.start_recording()
+    feed(d, tone(2))
+    d.stop_recording()
+    assert "cleaned_text" not in d.history.recent(1)[0]

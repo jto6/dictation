@@ -89,3 +89,41 @@ class TestFormatHistory:
     def test_long_text_truncated_single_line(self):
         line = dd.format_history([{"text": "word " * 100 + "\nnext"}], width=40)
         assert "\n" not in line and line.endswith("…")
+
+
+class TestSaveEdit:
+    def bulletized(self, tmp_path):
+        h = make(tmp_path)
+        h.record({"text": "older", "raw_text": "older raw"})
+        h.record({"text": "- a\n- b", "raw_text": "a and b", "cleaned_text": "A and b.",
+                  "post_cmd": "bulletize --backend local"})
+        return h
+
+    def test_pairs_edit_with_latest(self, tmp_path):
+        h = self.bulletized(tmp_path)
+        msg = dd.save_edit(h, "- a\n\t- b\n", 1)
+        assert msg.startswith("Saved")
+        sample = json.loads(h.edits_file.read_text().splitlines()[-1])
+        assert sample["raw_text"] == "a and b"
+        assert sample["cleaned_text"] == "A and b."
+        assert sample["ai_text"] == "- a\n- b"
+        assert sample["edited_text"] == "- a\n\t- b"
+        assert sample["post_cmd"] == "bulletize --backend local"
+        assert sample["dictation_ts"] == h.recent(1)[0]["ts"]
+
+    def test_nth_and_raw_fallback(self, tmp_path):
+        h = make(tmp_path)
+        h.record({"text": "plain dictation"})
+        h.record({"text": "newer"})
+        dd.save_edit(h, "Plain dictation.", 2)
+        sample = json.loads(h.edits_file.read_text())
+        assert sample["raw_text"] == "plain dictation" and sample["post_cmd"] == "raw"
+        assert "cleaned_text" not in sample
+
+    def test_refuses_empty_unchanged_missing(self, tmp_path):
+        h = self.bulletized(tmp_path)
+        assert "empty" in dd.save_edit(h, "  \n", 1)
+        assert "unchanged" in dd.save_edit(h, "- a\n- b\n", 1)
+        assert "No dictation #9" in dd.save_edit(h, "x", 9)
+        assert "clipboard" in dd.save_edit(h, None, 1)
+        assert not h.edits_file.exists()

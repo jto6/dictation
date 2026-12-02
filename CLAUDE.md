@@ -265,6 +265,21 @@ watch items above: unlike `last-recording-raw.wav`, it isn't overwritten by
 the next dictation. It holds everything you dictated, so it's on local disk
 under your home directory, not in the repo.
 
+### Before/after samples for tuning post-processing
+
+`save-edit [N]` pairs the clipboard (your hand-edited version) with dictation #N
+and appends it to `edits.jsonl` next to the history: `raw_text` (Whisper),
+`cleaned_text` (bulletize's text-clean stage), `ai_text` (what was typed),
+`edited_text` (what you wanted), and `post_cmd`. Each line stands alone, so the
+file is a test set for comparing prompts and models.
+
+- **Why:** bulletize output usually needed heavy restructuring by hand, and it
+  wasn't clear whether the model, the prompt, or the text-clean stage was at fault.
+- **Intermediate stage:** the daemon sets `BULLETIZE_CLEANED_OUT` to
+  `/tmp/whisper-dictation/post-stage1.txt`; the bulletize wrapper (in
+  `~/dev/claudecode_workflows/bin/`) tees its text-clean output there. The file is
+  deleted before each run, so a wrapper that doesn't write it records nothing.
+
 ## Runtime State
 
 All runtime files are in `/tmp/whisper-dictation/`:
@@ -274,7 +289,7 @@ All runtime files are in `/tmp/whisper-dictation/`:
 - `daemon.log` - Log file
 - `recording.wav` - Temporary audio file (deleted after transcription)
 
-Persistent history is in `~/.local/share/whisper-dictation/` (`history.jsonl`, `audio/*.flac`).
+Persistent history is in `~/.local/share/whisper-dictation/` (`history.jsonl`, `edits.jsonl`, `audio/*.flac`).
 
 ## Dependencies
 
@@ -310,6 +325,10 @@ The tests never touch the live daemon's socket or files.
 Running `./dictate-daemon.py` directly re-execs itself under `venv/bin/python3`
 (the shebang's system python3 lacks the dependencies). It skips the wrapper's
 cuDNN library paths, so start the daemon itself via `start-dictation-daemon.sh`.
+
+### Saving a corrected dictation
+Edit the output, copy it, then `./dictate-daemon.py save-edit` (latest dictation)
+or `save-edit N`. It works without the daemon running.
 
 ### Choosing the microphone
 `./dictate-daemon.py devices` lists inputs and shows what the setting resolves to.

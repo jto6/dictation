@@ -232,6 +232,7 @@ AUDIO_FILE = STATE_DIR / "recording.wav"
 LAST_AUDIO_FILE = STATE_DIR / "last-recording.wav"        # compressed+padded audio sent to Whisper
 LAST_RAW_AUDIO_FILE = STATE_DIR / "last-recording-raw.wav"  # original uncompressed audio (for debugging)
 POST_CMD_FILE = STATE_DIR / "batch-post-cmd"
+STAGE_FILE = STATE_DIR / "post-stage1.txt"  # bulletize's text-clean output
 
 
 def normalize_whitespace(text: str) -> str:
@@ -950,6 +951,7 @@ class History:
     def __init__(self, base_dir: Path, audio_days: float = HISTORY_AUDIO_DAYS):
         self.base_dir = base_dir
         self.file = base_dir / "history.jsonl"
+        self.edits_file = base_dir / "edits.jsonl"
         self.audio_dir = base_dir / "audio"
         self.audio_days = audio_days
 
@@ -992,6 +994,30 @@ class History:
         with_text = [e for e in self.recent(max(n, 1) + 200) if e.get("text")]
         return with_text[-n] if 0 < n <= len(with_text) else None
 
+    def record_edit(self, edited_text: str, n: int = 1,
+                    now: datetime | None = None) -> dict | None:
+        """Pair your hand-edited version with the n-th dictation (as numbered by
+        `history`) in edits.jsonl. Each line is a self-contained before/after
+        sample for tuning post-processing prompts and models. None if no #n."""
+        entry = self.nth_text(n)
+        if entry is None:
+            return None
+        now = now or datetime.now()
+        sample = {
+            "ts": now.isoformat(timespec="seconds"),
+            "dictation_ts": entry.get("ts"),
+            "post_cmd": entry.get("post_cmd", "raw"),
+            "raw_text": entry.get("raw_text", entry["text"]),
+            "cleaned_text": entry.get("cleaned_text"),
+            "ai_text": entry["text"],
+            "edited_text": edited_text,
+        }
+        sample = {k: v for k, v in sample.items() if v is not None}
+        self.base_dir.mkdir(parents=True, exist_ok=True)
+        with open(self.edits_file, "a") as f:
+            f.write(json.dumps(sample, ensure_ascii=False) + "\n")
+        return sample
+
     def prune_audio(self, now: float | None = None) -> int:
         """Delete saved audio older than audio_days; return how many."""
         if not self.audio_dir.is_dir():
@@ -1006,6 +1032,35 @@ class History:
             except OSError:
                 pass
         return removed
+
+
+def read_clipboard() -> str | None:
+    """Current clipboard text (Wayland, then X11), or None if unreadable."""
+    for argv in (["wl-paste", "--no-newline"], ["xclip", "-o", "-selection", "clipboard"]):
+        try:
+            r = subprocess.run(argv, capture_output=True, text=True, timeout=5)
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        if r.returncode == 0:
+            return r.stdout
+    return None
+
+
+def save_edit(history: History, edited: str | None, n: int = 1) -> str:
+    """Store `edited` as the corrected version of dictation #n; return a message."""
+    if edited is None:
+        return "Could not read the clipboard (need wl-paste or xclip)"
+    edited = edited.strip("\n")
+    if not edited.strip():
+        return "Clipboard is empty: copy your edited text first"
+    entry = history.nth_text(n)
+    if entry is None:
+        return f"No dictation #{n} in history"
+    if edited == entry["text"].strip("\n"):
+        return f"Clipboard matches dictation #{n} unchanged; copy your edited version first"
+    sample = history.record_edit(edited, n)
+    return (f"Saved edit of #{n} ({sample['post_cmd']}, {sample['dictation_ts']}): "
+            f"{len(sample['ai_text'])} → {len(edited)} chars in {history.edits_file}")
 
 
 def format_history(entries: list, width: int = 90) -> str:
@@ -2299,6 +2354,7 @@ class DictationDaemon:
 
         warnings = []
         raw_transcript = ""
+        cleaned_text = None
         try:
             start = time.time()
             transcribe_opts = dict(
@@ -2377,7 +2433,7 @@ class DictationDaemon:
                 log(f"Transcribed in {elapsed:.2f}s: {text}")
             log(f"Raw transcript: {text}")
             raw_transcript = text
-            text = self._run_post_processor(text)
+            text, cleaned_text = self._run_post_processor(text)
             text = text.rstrip('\n')
         except Exception as e:
             log(f"Transcription error: {e}")
@@ -2388,7 +2444,8 @@ class DictationDaemon:
 
         self._record_history(
             mode="batch", audio=raw_audio, text=text, raw_text=raw_transcript,
-            status="typed" if text else "no_speech", warnings=warnings)
+            status="typed" if text else "no_speech", warnings=warnings,
+            cleaned_text=cleaned_text)
 
         if text:
             notify(f"✓ {text[:40]}..." if len(text) > 40 else f"✓ {text}", "low")
@@ -2406,7 +2463,8 @@ class DictationDaemon:
         return self.last_audio_time is not None and self.session_peak < DEAD_MIC_PEAK
 
     def _record_history(self, *, mode: str, audio, text: str, raw_text: str,
-                        status: str, warnings: list | None = None):
+                        status: str, warnings: list | None = None,
+                        cleaned_text: str | None = None):
         """Append this recording to the history; never let it break dictation."""
         if self.history is None:
             return
@@ -2424,6 +2482,8 @@ class DictationDaemon:
                 entry["raw_text"] = raw_text
             if mode == "batch" and self.batch_post_cmd:
                 entry["post_cmd"] = shlex.join(self.batch_post_cmd)
+            if cleaned_text:
+                entry["cleaned_text"] = cleaned_text
             if warnings:
                 entry["warnings"] = warnings
             self.history.record(entry, audio)
@@ -2516,10 +2576,15 @@ class DictationDaemon:
         log(f"One-shot restored to: {restored_cmd}")
         notify(f"↩ Restored: {restored_cmd}", "normal")
 
-    def _run_post_processor(self, text: str) -> str:
+    def _run_post_processor(self, text: str) -> tuple[str, str | None]:
+        """Rewrite `text` with the batch post-cmd.
+
+        Returns (result, cleaned): `cleaned` is the intermediate text-clean
+        output for two-stage wrappers like bulletize, or None.
+        """
         cmd = list(self.batch_post_cmd)
         if not cmd:
-            return text
+            return text, None
         label = shlex.join(cmd)
         # Extend PATH so that `clip`, `text-clean`, and `bulletize` are found.
         # They live in ~/dev/claudecode_workflows/bin/ which may not be on the daemon's PATH.
@@ -2533,6 +2598,9 @@ class DictationDaemon:
         env.update(api_env)
         if node_bin_dir:
             env["PATH"] = node_bin_dir + ":" + env["PATH"]
+        # bulletize writes its cleanup-stage output here (see BULLETIZE_CLEANED_OUT).
+        STAGE_FILE.unlink(missing_ok=True)
+        env["BULLETIZE_CLEANED_OUT"] = str(STAGE_FILE)
         try:
             notify(f"✏️ Rewriting ({label})...", "low")
             # Use --stdin to pipe text directly; avoids wl-copy blocking on clipboard write.
@@ -2543,21 +2611,25 @@ class DictationDaemon:
             ).stdout
             if not rewritten.strip():
                 log(f"Post-processor {label} returned empty; using raw")
-                return text
+                return text, None
             log(f"Post-processed via {label}: {len(text)} → {len(rewritten)} chars")
-            return rewritten
+            try:
+                cleaned = STAGE_FILE.read_text().strip() or None
+            except OSError:
+                cleaned = None
+            return rewritten, cleaned
         except subprocess.TimeoutExpired:
             log(f"Post-processor {label} timed out after {POST_TIMEOUT_SEC}s; using raw")
             notify("⚠️ Rewrite timeout — using raw transcript", "normal")
-            return text
+            return text, None
         except subprocess.CalledProcessError as e:
             log(f"Post-processor {label} failed (exit {e.returncode}): {e.stderr}")
             notify("⚠️ Rewrite failed — using raw transcript", "normal")
-            return text
+            return text, None
         except FileNotFoundError:
             log(f"Post-processor command not found: {cmd[0]}; using raw")
             notify("⚠️ Rewrite tool missing — using raw transcript", "normal")
-            return text
+            return text, None
 
     def toggle(self) -> str:
         """Toggle recording state."""
@@ -2872,6 +2944,15 @@ def main():
         # Read the file directly so history works without the daemon.
         n = int(sys.argv[2]) if len(sys.argv) >= 3 and sys.argv[2].isdigit() else 10
         print(format_history(History(HISTORY_DIR).recent(n)))
+    elif cmd == "save-edit":
+        # Read the file directly so this works without the daemon.
+        n = int(sys.argv[2]) if len(sys.argv) >= 3 and sys.argv[2].isdigit() else 1
+        msg = save_edit(History(HISTORY_DIR), read_clipboard(), n)
+        print(msg)
+        notify(msg if msg.startswith("Saved") else f"⚠️ {msg}",
+               "low" if msg.startswith("Saved") else "normal")
+        if not msg.startswith("Saved"):
+            sys.exit(1)
     elif cmd == "repaste":
         if not is_daemon_running():
             print("Daemon not running. Start with: dictate-daemon.py start")
@@ -2895,7 +2976,7 @@ def main():
               f"set-mode <batch|streaming>|"
               f"one-shot <batch|streaming> <post_cmd>|"
               f"post-cmd [raw|<wrapper> [args...]]|status|"
-              f"history [n]|repaste [n]|devices]")
+              f"history [n]|repaste [n]|save-edit [n]|devices]")
         sys.exit(1)
 
 
