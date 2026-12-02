@@ -279,6 +279,9 @@ file is a test set for comparing prompts and models.
   `/tmp/whisper-dictation/post-stage1.txt`; the bulletize wrapper (in
   `~/dev/claudecode_workflows/bin/`) tees its text-clean output there. The file is
   deleted before each run, so a wrapper that doesn't write it records nothing.
+- **Analysis:** the `/analyze-edits` Claude Code command (in
+  `~/dev/claudecode_workflows/commands/`) turns the samples into prompt, model,
+  and pipeline recommendations, and logs each round in `dev-notes/rewrite-tuning.md`.
 
 ## Runtime State
 

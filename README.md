@@ -175,6 +175,23 @@ Tips for useful samples:
 
 Like the history, this file holds what you dictated and stays on local disk.
 
+#### Analyzing the samples
+
+Once you have a few pairs, run `/analyze-edits` in Claude Code (from any
+directory). The command lives in `~/dev/claudecode_workflows/commands/`
+(the same repo as the `bulletize` and `text-clean` wrappers), and its
+`install.zsh` links it into `~/.claude/commands/`. It:
+
+- works out what you keep fixing, and whether the cleanup stage or the bullet
+  stage causes it
+- replays your saved transcripts through prompt, pipeline, and model variants,
+  and compares each result with your edited version
+- recommends changes and records each round in `dev-notes/rewrite-tuning.md`
+
+Narrow it with an argument: `/analyze-edits bulletize` or
+`/analyze-edits since 2026-12-15`. It asks before sending any sample to a
+cloud model and before changing the production prompts.
+
 ## Customization
 
 ### Custom Keyboard Shortcut
