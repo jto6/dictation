@@ -307,6 +307,9 @@ The tests never touch the live daemon's socket or files.
 
 ### Recovering a dictation
 `./dictate-daemon.py history` lists recent dictations; `repaste N` types one again.
+Running `./dictate-daemon.py` directly re-execs itself under `venv/bin/python3`
+(the shebang's system python3 lacks the dependencies). It skips the wrapper's
+cuDNN library paths, so start the daemon itself via `start-dictation-daemon.sh`.
 
 ### Choosing the microphone
 `./dictate-daemon.py devices` lists inputs and shows what the setting resolves to.

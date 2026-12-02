@@ -25,6 +25,14 @@ from queue import Queue, Empty
 from pathlib import Path
 from datetime import datetime
 
+# Run directly (./dictate-daemon.py history) the shebang picks the system
+# python3, which lacks the venv's packages. Re-exec under the venv's python.
+_VENV_DIR = Path(__file__).resolve().parent / "venv"
+if (__name__ == "__main__" and (_VENV_DIR / "bin" / "python3").exists()
+        and Path(sys.prefix).resolve() != _VENV_DIR.resolve()):
+    os.execv(str(_VENV_DIR / "bin" / "python3"),
+             [str(_VENV_DIR / "bin" / "python3"), __file__, *sys.argv[1:]])
+
 import numpy as np
 import sounddevice as sd
 import soundfile as sf
