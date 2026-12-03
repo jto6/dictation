@@ -39,6 +39,12 @@ class StubService:
         self.fail = fail
         self.calls = []
 
+    def begin(self):
+        pass
+
+    def end(self):
+        pass
+
     def health(self):
         return {"protocol": self.protocol, "model": "medium.en cuda/int8_float16",
                 "hostname": self.hostname}

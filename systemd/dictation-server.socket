@@ -1,0 +1,12 @@
+# Socket activation for the Whisper server (see dev-notes/remote-gpu.md).
+# systemd listens here and starts dictation-server.service on the first
+# connection; requests wait in the backlog while the model loads.
+# Installed by install.sh into ~/.config/systemd/user/.
+[Unit]
+Description=Whisper transcription server socket (dictation)
+
+[Socket]
+ListenStream=127.0.0.1:8765
+
+[Install]
+WantedBy=sockets.target

@@ -1,18 +1,23 @@
 #!/usr/bin/env python3
 """
-Whisper transcription server for remote dictation.
+Whisper transcription server for dictation.
 
-Runs on the GPU machine (Study25) and keeps one Whisper model loaded. A
-dictation daemon on another machine reaches it through an SSH tunnel it opens
-on demand, sends each recording, and gets back segments with word timestamps,
-which it post-filters exactly as it does for its own local model. See
+The dictation daemon never loads Whisper; it sends each recording here and
+gets back segments with word timestamps, which it post-filters itself. Every
+machine runs this server: the daemon uses this machine's, or the GPU
+machine's (Study25) through an SSH tunnel when that one is reachable. See
 dev-notes/remote-gpu.md.
 
+install.sh runs it under systemd socket activation: systemd listens on
+127.0.0.1:8765 and starts the server on the first request. With --idle-exit
+(used on machines without a GPU) it exits after that many idle seconds, so the
+model's memory goes back to the OS until the next request starts it again.
+
 It listens on 127.0.0.1 only and has no authentication: SSH is the access
-control. Do not bind it to a public interface.
+control for other machines. Do not bind it to a public interface.
 
 Usage:
-    ./start-dictation-server.sh [--port 8765] [--model medium.en]
+    ./start-dictation-server.sh [--port 8765] [--model medium.en] [--idle-exit 600]
 """
 
 import argparse
@@ -52,6 +57,9 @@ class WhisperService:
     """The loaded model plus a lock: one GPU, one transcription at a time."""
 
     def __init__(self, model_size: str, device: str, compute_type: str, scratch_dir: Path):
+        self.busy = 0                       # requests in progress
+        self.last_activity = time.monotonic()
+        self.activity_lock = threading.Lock()
         self.model_size = model_size
         self.scratch_dir = scratch_dir
         self.model, self.desc = whisper_core.load_whisper_model(
@@ -62,6 +70,20 @@ class WhisperService:
     def health(self) -> dict:
         return {"protocol": whisper_core.PROTOCOL_VERSION, "model": self.desc,
                 "hostname": self.hostname}
+
+    def begin(self):
+        with self.activity_lock:
+            self.busy += 1
+            self.last_activity = time.monotonic()
+
+    def end(self):
+        with self.activity_lock:
+            self.busy -= 1
+            self.last_activity = time.monotonic()
+
+    def idle_for(self) -> float:
+        with self.activity_lock:
+            return 0.0 if self.busy else time.monotonic() - self.last_activity
 
     def transcribe(self, options: dict, audio: bytes, fmt: str) -> dict:
         with tempfile.NamedTemporaryFile(suffix=f".{fmt}", dir=self.scratch_dir) as f:
@@ -89,12 +111,26 @@ def make_handler(service: WhisperService):
             self.wfile.write(body)
 
         def do_GET(self):
+            service.begin()
+            try:
+                self._get()
+            finally:
+                service.end()
+
+        def do_POST(self):
+            service.begin()
+            try:
+                self._post()
+            finally:
+                service.end()
+
+        def _get(self):
             if self.path == "/health":
                 self._reply(200, service.health())
             else:
                 self._reply(404, {"error": "not found"})
 
-        def do_POST(self):
+        def _post(self):
             if self.path != "/transcribe":
                 self._reply(404, {"error": "not found"})
                 return
@@ -127,6 +163,25 @@ def make_handler(service: WhisperService):
     return Handler
 
 
+def systemd_socket():
+    """The listening socket systemd passed us (socket activation), or None."""
+    if os.environ.get("LISTEN_PID") != str(os.getpid()) or os.environ.get("LISTEN_FDS") != "1":
+        return None
+    for var in ("LISTEN_PID", "LISTEN_FDS", "LISTEN_FDNAMES"):
+        os.environ.pop(var, None)
+    return socket.socket(fileno=3)  # SD_LISTEN_FDS_START
+
+
+def idle_watch(server, service, idle_exit: float):
+    """Stop serving once nothing has happened for idle_exit seconds."""
+    while True:
+        time.sleep(min(30.0, idle_exit))
+        if service.idle_for() >= idle_exit:
+            log(f"Idle for {idle_exit:.0f}s; exiting to free the model's memory")
+            server.shutdown()
+            return
+
+
 def main():
     parser = argparse.ArgumentParser(description="Whisper transcription server for remote dictation")
     parser.add_argument("--host", default="127.0.0.1",
@@ -135,15 +190,31 @@ def main():
     parser.add_argument("--model", default=DEFAULT_MODEL, help="Whisper model size, or auto")
     parser.add_argument("--device", default="auto", help="auto, cuda or cpu")
     parser.add_argument("--compute-type", default="auto")
+    parser.add_argument("--idle-exit", type=float, default=0,
+                        help="exit after this many idle seconds (0 = never); "
+                             "with socket activation the next request starts it again")
     args = parser.parse_args()
 
     scratch = Path(tempfile.gettempdir()) / "whisper-dictation-server"
     scratch.mkdir(parents=True, exist_ok=True)
-    service = WhisperService(args.model, args.device, args.compute_type, scratch)
 
-    server = ThreadingHTTPServer((args.host, args.port), make_handler(service))
+    # Take systemd's socket before loading the model: requests that arrive
+    # meanwhile wait in its backlog and are answered once the model is ready.
+    sock = systemd_socket()
+    service = WhisperService(args.model, args.device, args.compute_type, scratch)
+    if sock is not None:
+        server = ThreadingHTTPServer(sock.getsockname(), make_handler(service), bind_and_activate=False)
+        server.socket.close()
+        server.socket = sock
+        where = f"{sock.getsockname()[0]}:{sock.getsockname()[1]} (socket-activated)"
+    else:
+        server = ThreadingHTTPServer((args.host, args.port), make_handler(service))
+        where = f"{args.host}:{args.port}"
     server.daemon_threads = True
-    log(f"Serving {service.desc} on {args.host}:{args.port} (protocol {whisper_core.PROTOCOL_VERSION})")
+    if args.idle_exit > 0:
+        threading.Thread(target=idle_watch, args=(server, service, args.idle_exit), daemon=True).start()
+    idle = f", exits after {args.idle_exit:.0f}s idle" if args.idle_exit > 0 else ""
+    log(f"Serving {service.desc} on {where} (protocol {whisper_core.PROTOCOL_VERSION}{idle})")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

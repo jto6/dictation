@@ -1,18 +1,18 @@
-# Whisper transcription server for remote dictation (see dev-notes/remote-gpu.md).
-# Install on the GPU machine as a user service:
-#   mkdir -p ~/.config/systemd/user
-#   ln -sf ~/dev/dictation/systemd/dictation-server.service ~/.config/systemd/user/
-#   systemctl --user daemon-reload
-#   systemctl --user enable --now dictation-server
-# With linger enabled (loginctl enable-linger), it runs without a login session.
+# Whisper transcription server for dictation (see dev-notes/remote-gpu.md).
+# Template: install.sh replaces __INSTALL_DIR__ and __SERVER_ARGS__ and
+# installs it into ~/.config/systemd/user/. Do not link this file directly.
+# Started by dictation-server.socket on the first request; on a GPU machine
+# install.sh also enables it so the model is loaded at login.
 [Unit]
-Description=Whisper transcription server for remote dictation
-After=network.target
+Description=Whisper transcription server (dictation)
+Requires=dictation-server.socket
+After=dictation-server.socket
 
 [Service]
-ExecStart=%h/dev/dictation/start-dictation-server.sh --port 8765
+ExecStart=__INSTALL_DIR__/start-dictation-server.sh __SERVER_ARGS__
+# A clean exit (idle timeout) is not restarted; the socket starts it again.
 Restart=on-failure
-RestartSec=10
+RestartSec=5
 
 [Install]
 WantedBy=default.target
