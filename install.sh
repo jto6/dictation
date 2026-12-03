@@ -193,8 +193,8 @@ else
 fi
 
 # Make scripts executable
-chmod +x dictate-daemon.py dictate-toggle.py
-chmod +x start-dictation-daemon.sh start-dictation-toggle.sh
+chmod +x dictate-daemon.py dictate-toggle.py dictate-server.py
+chmod +x start-dictation-daemon.sh start-dictation-toggle.sh start-dictation-server.sh
 chmod +x setup-shortcut.sh
 
 # Check for GNOME
@@ -236,6 +236,50 @@ if [[ "$SESSION_TYPE" == "wayland" && "$XDG_CURRENT_DESKTOP" == *"GNOME"* ]]; th
         echo "    gnome-extensions enable $EXT_UUID"
         echo "  Until then dictation still works, using simulated typing."
     fi
+fi
+
+# Whisper server (dev-notes/remote-gpu.md). The daemon never loads Whisper;
+# it sends recordings to this server, or to the GPU machine's when it can
+# reach it. systemd listens on 127.0.0.1:8765 and starts the server on the
+# first request. On a GPU machine it is also started at login and stays
+# loaded; without one it exits after 10 idle minutes so the model's memory
+# (~1.2 GB) is returned until it is needed again.
+SERVER_UNIT_DIR="$HOME/.config/systemd/user"
+if [ "$HAS_GPU" = true ]; then
+    SERVER_ARGS="--port 8765"
+else
+    SERVER_ARGS="--port 8765 --idle-exit 600"
+fi
+echo ""
+echo "Installing the Whisper server (dictation-server.socket/.service)..."
+mkdir -p "$SERVER_UNIT_DIR"
+sed -e "s|__INSTALL_DIR__|$SCRIPT_DIR|g" -e "s|__SERVER_ARGS__|$SERVER_ARGS|g" \
+    systemd/dictation-server.service > "$SERVER_UNIT_DIR/dictation-server.service"
+cp systemd/dictation-server.socket "$SERVER_UNIT_DIR/dictation-server.socket"
+systemctl --user daemon-reload
+systemctl --user enable --now dictation-server.socket > /dev/null 2>&1 \
+    || echo "⚠ Could not enable dictation-server.socket"
+if [ "$HAS_GPU" = true ]; then
+    systemctl --user enable dictation-server.service > /dev/null 2>&1 || true
+else
+    systemctl --user disable dictation-server.service > /dev/null 2>&1 || true
+fi
+# A running server must pick up the updated code; a stopped one starts on demand.
+if [ "$HAS_GPU" = true ] || systemctl --user is-active --quiet dictation-server.service; then
+    systemctl --user restart dictation-server.service || echo "⚠ Could not restart dictation-server.service"
+fi
+
+# Ask it for /health; on a machine without a GPU this starts it and loads the model.
+HEALTH=$(python3 -c 'import urllib.request as u; print(u.urlopen("http://127.0.0.1:8765/health", timeout=120).read().decode())' 2>/dev/null) || HEALTH=""
+if [ -n "$HEALTH" ]; then
+    echo "✓ Whisper server answers: $HEALTH"
+else
+    echo "⚠ Whisper server did not answer on 127.0.0.1:8765. Dictation needs it."
+    echo "  Check: journalctl --user -u dictation-server -n 30"
+fi
+if [ "$HAS_GPU" = true ] && ! loginctl show-user "$USER" -p Linger 2>/dev/null | grep -q 'Linger=yes'; then
+    echo "  Note: linger is off, so other machines can't use this server while"
+    echo "  you are logged out. To change that: sudo loginctl enable-linger $USER"
 fi
 
 # Restart daemon if running (to pick up updates)
