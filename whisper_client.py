@@ -1,17 +1,24 @@
-"""Use a Whisper server and Ollama on another machine when it can be reached.
+"""Clients for the Whisper server (dictate-server.py), local and remote.
 
-The dictation daemon owns an SSH tunnel to the GPU machine (Study25) and opens
-it only when a recording starts, so an offline laptop never runs a retry loop
-or a background service. See dev-notes/remote-gpu.md for the design.
+The dictation daemon never loads Whisper itself. Every machine runs
+dictate-server.py, socket-activated by systemd on 127.0.0.1:8765, and the
+daemon sends each recording to the first server that can take it:
 
-    start recording -> prepare(): spawn `ssh -N -L ...` in the background
-    stop recording  -> transcribe(): use the server if the tunnel came up in
-                       time, otherwise raise RemoteUnavailable and the daemon
-                       transcribes locally
+    RemoteBackend  Study25's server through an SSH tunnel the daemon opens on
+                   demand, so an offline laptop runs no retry loop or service
+    LocalServer    this machine's server; systemd starts it on the first
+                   request, and on a CPU machine it exits when idle so the
+                   model's ~1.2 GB is returned to the OS
+
+See dev-notes/remote-gpu.md for the design.
+
+    start recording -> RemoteBackend.prepare(): spawn `ssh -N -L ...`;
+                       LocalServer.warm() when the remote is known down
+    stop recording  -> RemoteBackend.transcribe() if the tunnel came up in
+                       time, else LocalServer.transcribe()
     idle            -> the tunnel is closed after IDLE_CLOSE_S without use
 
-Every failure path is quiet (one log line) and ends in RemoteUnavailable, so
-the caller has exactly one thing to handle.
+Every failure ends in ServerUnavailable, so the caller has one thing to handle.
 """
 
 import ctypes
@@ -31,12 +38,85 @@ import soundfile as sf
 import whisper_core
 
 
-class RemoteUnavailable(Exception):
-    """The remote server can't be used for this request; transcribe locally."""
+class ServerUnavailable(Exception):
+    """This server can't take the request (refused, timed out, errored)."""
 
 
-class RemoteNotReady(RemoteUnavailable):
-    """No usable server right now (offline, connecting, backing off). Already logged."""
+class RemoteNotReady(ServerUnavailable):
+    """No usable remote right now (offline, connecting, backing off). Already logged."""
+
+
+class ServerClient:
+    """HTTP client for one dictate-server.py endpoint."""
+
+    def __init__(self, url: str):
+        self.url = url
+
+    def health(self, timeout: float) -> dict | None:
+        try:
+            with urllib.request.urlopen(self.url + "/health", timeout=timeout) as r:
+                return json.loads(r.read())
+        except (OSError, ValueError):
+            return None
+
+    def transcribe(self, audio_file, timeout_fn, **options):
+        """POST the audio; returns (segments, model description, stats dict).
+
+        timeout_fn(duration_s) gives the request timeout. Raises ServerUnavailable.
+        """
+        audio, sr = sf.read(str(audio_file), dtype="int16")
+        duration = len(audio) / sr
+        # 16-bit FLAC is lossless against the 16-bit WAV the daemon writes.
+        buf = io.BytesIO()
+        sf.write(buf, audio, sr, format="FLAC", subtype="PCM_16")
+        body = whisper_core.encode_request(options, buf.getvalue())
+        req = urllib.request.Request(
+            self.url + "/transcribe", data=body, method="POST",
+            headers={"Content-Type": "application/octet-stream"})
+        start = time.monotonic()
+        try:
+            with urllib.request.urlopen(req, timeout=timeout_fn(duration)) as r:
+                result = json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            try:
+                detail = json.loads(e.read()).get("error", "")
+            except Exception:
+                detail = ""
+            raise ServerUnavailable(f"server error {e.code}: {detail}") from e
+        except (OSError, ValueError) as e:
+            raise ServerUnavailable(f"request to {self.url} failed: {e}") from e
+        stats = {"kb": len(body) // 1024, "duration": duration,
+                 "round_trip": time.monotonic() - start, "server": result.get("elapsed", 0.0)}
+        return whisper_core.segments_from_json(result["segments"]), result.get("model", "?"), stats
+
+
+class LocalServer:
+    """This machine's dictate-server.py, socket-activated on 127.0.0.1:8765.
+
+    A request to a stopped server makes systemd start it; the request then
+    waits in the socket's backlog while the model loads, so the timeout must
+    cover a model load (3s for medium.en on CPU, minutes on first download).
+    """
+
+    LOAD_ALLOWANCE_S = 120.0
+
+    def __init__(self, port: int, log=print):
+        self.client = ServerClient(f"http://127.0.0.1:{port}")
+        self.log = log
+
+    def transcribe(self, audio_file, **options):
+        """Returns (segments, model description). Raises ServerUnavailable."""
+        # CPU transcription runs at ~0.4x real time (26s for a 72s clip).
+        segments, desc, stats = self.client.transcribe(
+            audio_file, lambda d: self.LOAD_ALLOWANCE_S + 1.0 * d, **options)
+        self.log(f"Local server: {stats['duration']:.1f}s of audio in {stats['round_trip']:.2f}s "
+                 f"(server {stats['server']:.2f}s)")
+        return segments, desc
+
+    def warm(self):
+        """Start the server (and its model load) in the background; never blocks."""
+        threading.Thread(target=self.client.health, args=(self.LOAD_ALLOWANCE_S,),
+                         daemon=True).start()
 
 
 # Resolved here, in the parent: the forked child must not load libraries,
@@ -93,6 +173,7 @@ class RemoteBackend:
         self._reaper = None
         self._spawn_q: queue.Queue = queue.Queue()
         self._spawner = None
+        self.client = ServerClient(self.whisper_url)
 
     # --- URLs ----------------------------------------------------------------
 
@@ -231,11 +312,7 @@ class RemoteBackend:
     # --- health ----------------------------------------------------------------
 
     def _get_health(self, timeout: float) -> dict | None:
-        try:
-            with urllib.request.urlopen(self.whisper_url + "/health", timeout=timeout) as r:
-                return json.loads(r.read())
-        except (OSError, ValueError):
-            return None
+        return self.client.health(timeout)
 
     def _accept_health(self, health: dict) -> bool:
         """Check a /health answer; disable remote use if it is pointless."""
@@ -313,44 +390,31 @@ class RemoteBackend:
             time.sleep(0.1)
 
     def transcribe(self, audio_file, *, max_wait_s: float, **options):
-        """Transcribe on the server; returns (segments, info=None) like the local model.
+        """Transcribe on the remote server; returns (segments, model description).
 
-        Raises RemoteUnavailable on any failure so the caller falls back.
+        Raises RemoteNotReady if there is no usable server now, and
+        ServerUnavailable if the request itself fails.
         """
         if not self.wait_ready(max_wait_s):
             raise RemoteNotReady(self._last_failure or "not ready")
-        audio, sr = sf.read(str(audio_file), dtype="int16")
-        duration = len(audio) / sr
-        # 16-bit FLAC is lossless against the 16-bit WAV the local model reads.
-        buf = io.BytesIO()
-        sf.write(buf, audio, sr, format="FLAC", subtype="PCM_16")
-        body = whisper_core.encode_request(options, buf.getvalue())
-        # Upload time dominates on a slow link; the GPU needs well under 1s.
-        timeout = 15.0 + 0.5 * duration
-        req = urllib.request.Request(
-            self.whisper_url + "/transcribe", data=body, method="POST",
-            headers={"Content-Type": "application/octet-stream"})
-        start = time.monotonic()
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as r:
-                result = json.loads(r.read())
-        except urllib.error.HTTPError as e:
-            try:
-                detail = json.loads(e.read()).get("error", "")
-            except Exception:
-                detail = ""
+            # Upload time dominates on a slow link; the GPU needs well under 1s.
+            segments, desc, stats = self.client.transcribe(
+                audio_file, lambda d: 15.0 + 0.5 * d, **options)
+        except ServerUnavailable:
             with self.lock:
                 self.healthy_until = 0.0
-            raise RemoteUnavailable(f"server error {e.code}: {detail}") from e
-        except (OSError, ValueError) as e:
-            with self.lock:
-                self.healthy_until = 0.0
-            raise RemoteUnavailable(f"request failed: {e}") from e
+            raise
         with self.lock:
             self.last_used = time.monotonic()
-        self.log(f"Remote: {len(body) // 1024} KB, {duration:.1f}s of audio, "
-                 f"round trip {time.monotonic() - start:.2f}s (server {result.get('elapsed', 0):.2f}s)")
-        return whisper_core.segments_from_json(result["segments"]), None
+        self.log(f"Remote: {stats['kb']} KB, {stats['duration']:.1f}s of audio, "
+                 f"round trip {stats['round_trip']:.2f}s (server {stats['server']:.2f}s)")
+        return segments, self.server_desc or desc
+
+    def known_down(self) -> bool:
+        """True when the remote will not be tried for the next recording."""
+        with self.lock:
+            return bool(self.disabled_reason) or time.monotonic() < self.retry_at
 
     def ollama_host(self) -> str | None:
         """The forwarded Ollama URL if the tunnel is up and Ollama answers, else None."""

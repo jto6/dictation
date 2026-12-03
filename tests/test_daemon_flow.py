@@ -80,10 +80,24 @@ def tone(seconds, amp=0.3):
     return (amp * np.sin(2 * np.pi * 220 * t)).astype(np.float32)
 
 
+class StubLocalServer:
+    """Stands in for LocalServer, transcribing with the daemon's test-only `model`."""
+
+    def __init__(self, daemon):
+        self.daemon = daemon
+
+    def transcribe(self, path, **kwargs):
+        segments, _ = self.daemon.model.transcribe(path, **kwargs)
+        return list(segments), "stub"
+
+    def warm(self):
+        pass
+
+
 def make_daemon(text="get commit the fix"):
     d = dd.DictationDaemon()
     d.model = StubModel(text)
-    d.model_desc = "stub"
+    d.local = StubLocalServer(d)
     return d
 
 

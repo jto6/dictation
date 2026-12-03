@@ -40,24 +40,23 @@ import soundfile as sf
 # Sibling modules. The tests load this file by path, so the repo directory is
 # not necessarily on sys.path.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import whisper_core  # noqa: E402
-from remote_backend import RemoteBackend, RemoteNotReady, RemoteUnavailable  # noqa: E402
+from whisper_client import LocalServer, RemoteBackend, RemoteNotReady, ServerUnavailable  # noqa: E402
 
 # Configuration
 SAMPLE_RATE = 16000
 CHANNELS = 1
 
-# Model/device/compute settings - will auto-detect best configuration
-# Set to specific values to override auto-detection
-MODEL_SIZE = "medium.en"  # "auto", "tiny.en", "base.en", "small.en", "medium.en", "large-v3"
-DEVICE = "auto"  # "auto", "cuda", or "cpu"
-COMPUTE_TYPE = "auto"  # "auto", "int8_float16", "float16", "float32", "int8" (auto picks int8_float16 on GPU)
+# Whisper runs in dictate-server.py, never in this daemon. Every machine runs
+# one (install.sh sets it up as a socket-activated user service), and the
+# model, device and compute type are its settings (--model, --device,
+# --compute-type; see dictate-server.py and install.sh).
+LOCAL_SERVER_PORT = 8765
 
 # Remote transcription and rewriting on a GPU machine (dev-notes/remote-gpu.md).
 # When a recording starts, the daemon opens an SSH tunnel to the first reachable
 # host below and sends the audio to dictate-server.py there; `--backend local`
 # rewrites go to that machine's Ollama. Whenever the tunnel isn't up in time,
-# everything runs locally exactly as before.
+# this machine's own server (LOCAL_SERVER_PORT) is used instead.
 #   DICTATION_REMOTE=0              disables remote use on this machine
 #   DICTATION_REMOTE_HOSTS=a,b      overrides REMOTE_SSH_HOSTS (ssh config names)
 REMOTE_ENABLED = True
@@ -1744,7 +1743,6 @@ def make_remote_backend():
 
 class DictationDaemon:
     def __init__(self):
-        self.model = None
         self.recording = False
         self.audio_data = []
         self.stream = None
@@ -1780,9 +1778,10 @@ class DictationDaemon:
         self.mic_warned = False
         self._status_logged = False
 
-        self.model_desc = ""  # e.g. "medium.en cuda/int8_float16", for history
-        self.last_model_desc = ""  # model that transcribed the latest recording (remote or local)
+        self.last_model_desc = ""  # model that transcribed the latest recording, for history
+        self.local = LocalServer(LOCAL_SERVER_PORT, log=log)
         self.remote = make_remote_backend()
+        self._server_warned = False  # one "no server" notification per recording
         self.history = History(HISTORY_DIR) if HISTORY_ENABLED else None
 
         # Window that was focused when batch recording started. Used to refocus
@@ -1790,32 +1789,29 @@ class DictationDaemon:
         self.target_window_id: str | None = None
 
     def _transcribe(self, audio_file, *, remote_wait_s: float = REMOTE_BATCH_WAIT_S, **kwargs):
-        """Transcribe audio_file; returns (segments as a list, info).
+        """Transcribe audio_file on a Whisper server; returns (segments, None).
 
         Uses the remote server when its tunnel is up (waiting at most
-        remote_wait_s for one that is still connecting), else the local model.
+        remote_wait_s for one that is still connecting), else this machine's
+        server. Raises ServerUnavailable if neither can take it.
         """
         if self.remote is not None:
             try:
-                result = self.remote.transcribe(audio_file, max_wait_s=remote_wait_s, **kwargs)
-                self.last_model_desc = self.remote.server_desc
-                return result
+                segments, self.last_model_desc = self.remote.transcribe(
+                    audio_file, max_wait_s=remote_wait_s, **kwargs)
+                return segments, None
             except RemoteNotReady:
                 pass  # offline or backing off; the backend logged it once
-            except RemoteUnavailable as e:
-                log(f"Remote transcription failed ({e}); transcribing locally")
-        self.last_model_desc = self.model_desc
-        return self._transcribe_local(audio_file, **kwargs)
+            except ServerUnavailable as e:
+                log(f"Remote transcription failed ({e}); using the local server")
+        segments, self.last_model_desc = self.local.transcribe(audio_file, **kwargs)
+        return segments, None
 
-    def _transcribe_local(self, audio_file, **kwargs):
-        """Transcribe with this machine's model (CPU retry on CUDA OOM)."""
-        return whisper_core.transcribe_with_cpu_fallback(
-            self.model, MODEL_SIZE, audio_file, log, **kwargs)
-
-    def load_model(self):
-        """Load this machine's Whisper model (see whisper_core.load_whisper_model)."""
-        self.model, self.model_desc = whisper_core.load_whisper_model(
-            MODEL_SIZE, DEVICE, COMPUTE_TYPE, STATE_DIR, log)
+    def _warn_no_server(self, e: Exception):
+        log(f"No Whisper server could transcribe: {e}")
+        if not self._server_warned:
+            self._server_warned = True
+            notify("⚠️ Whisper server not running (run ./install.sh)", "critical")
 
     def audio_callback(self, indata, frames, time_info, status):
         """Audio stream callback."""
@@ -1938,6 +1934,8 @@ class DictationDaemon:
                     # Keep context from getting too long
                     if len(self.previous_text) > 500:
                         self.previous_text = self.previous_text[-300:]
+            except ServerUnavailable as e:
+                self._warn_no_server(e)
             except Exception as e:
                 log(f"Phrase transcription error: {e}")
             finally:
@@ -1956,6 +1954,7 @@ class DictationDaemon:
             self.previous_text = ""  # Reset context for new recording session
             self.session_peak = 0.0
             self.last_model_desc = ""
+            self._server_warned = False
             self.last_audio_time = None
             self.mic_warned = False
             self._status_logged = False
@@ -2001,6 +2000,10 @@ class DictationDaemon:
             if self.remote is not None:
                 # Connect while the user speaks, so the tunnel is ready at stop.
                 threading.Thread(target=self.remote.prepare, daemon=True).start()
+            if self.remote is None or self.remote.known_down():
+                # The local server will do this one: have systemd start it
+                # now so its model loads while the user speaks.
+                self.local.warm()
 
             # Start streaming transcription worker if in streaming mode
             if self.streaming_mode:
@@ -2107,6 +2110,8 @@ class DictationDaemon:
             status = "typed" if text else "no_speech"
             if not text and self._mic_was_silent():
                 status = "mic_silent"
+            elif not text and self._server_warned:
+                status = "no_server"
             self._record_history(
                 mode="streaming", audio=audio, text=text, raw_text=text, status=status)
             log("Streaming recording stopped")
@@ -2272,6 +2277,10 @@ class DictationDaemon:
             raw_transcript = text
             text, cleaned_text = self._run_post_processor(text)
             text = text.rstrip('\n')
+        except ServerUnavailable as e:
+            self._warn_no_server(e)
+            warnings.append(f"no Whisper server: {e}")
+            text = ""
         except Exception as e:
             log(f"Transcription error: {e}")
             warnings.append(f"transcription error: {e}")
@@ -2279,10 +2288,10 @@ class DictationDaemon:
         finally:
             AUDIO_FILE.rename(LAST_AUDIO_FILE)
 
+        status = "typed" if text else ("no_server" if self._server_warned else "no_speech")
         self._record_history(
             mode="batch", audio=raw_audio, text=text, raw_text=raw_transcript,
-            status="typed" if text else "no_speech", warnings=warnings,
-            cleaned_text=cleaned_text)
+            status=status, warnings=warnings, cleaned_text=cleaned_text)
 
         if text:
             notify(f"✓ {text[:40]}..." if len(text) > 40 else f"✓ {text}", "low")
@@ -2293,6 +2302,8 @@ class DictationDaemon:
             return f"OK: {text}"
         else:
             self.target_window_id = None
+            if status == "no_server":
+                return "No Whisper server"
             notify("No speech detected", "normal")
             return "No speech"
 
@@ -2311,7 +2322,7 @@ class DictationDaemon:
                 "duration_s": round(len(audio) / SAMPLE_RATE, 2) if audio is not None else 0.0,
                 "status": status,
                 "text": text,
-                "model": self.last_model_desc or self.model_desc,
+                "model": self.last_model_desc,
                 "input": self.device_name,
                 "peak": round(self.session_peak, 5),
             }
@@ -2610,8 +2621,10 @@ class DictationDaemon:
         with open(PID_FILE, "w") as f:
             f.write(str(os.getpid()))
 
-        # Load model
-        self.load_model()
+        # No model to load: Whisper runs in dictate-server.py (LOCAL_SERVER_PORT,
+        # socket-activated, so it starts on the first request).
+        log(f"Whisper: local server 127.0.0.1:{LOCAL_SERVER_PORT}"
+            + (f", remote via {', '.join(self.remote.ssh_hosts)}" if self.remote else ""))
         try:
             self.vad = StreamingVAD()
             log("Streaming VAD: Silero")

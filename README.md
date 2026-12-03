@@ -6,7 +6,7 @@ Voice-to-text dictation for Linux using Whisper with optional GPU acceleration. 
 
 - **Fast transcription** - ~0.3s for 50 seconds of audio with GPU (RTX 4070), or a few seconds on CPU
 - **Toggle-based recording** - Press shortcut to start, press again to stop and transcribe
-- **Daemon mode** - Keeps Whisper model in memory for instant response
+- **Daemon + server** - The daemon records and types; a Whisper server (local, or a GPU machine's over SSH) transcribes
 - **Technical vocabulary** - Optimized for programming terms (git, Linux, Python, etc.)
 - **Customizable replacements** - Fix common transcription errors
 - **Desktop notifications** - Visual feedback for recording state
@@ -79,7 +79,7 @@ chmod +x *.py *.sh
 2. **Speak** your message
 3. **Press Super+Z** again - Stops, transcribes, and types at cursor
 
-The first toggle after login takes ~2-3 seconds (loads the Whisper model). Subsequent uses are instant.
+On a machine without a GPU, the local Whisper server starts on demand and stops after 10 idle minutes, so the first dictation after a pause waits ~3 seconds for the model to load. On a GPU machine it stays loaded.
 
 ### Choosing a Mode
 
@@ -242,44 +242,23 @@ your_project_name, your_framework, your_terminology,
 """
 ```
 
-### Switch Between GPU and CPU
+### Model, Device and Compute Type
 
-Edit `dictate-daemon.py`:
-
-```python
-# For GPU (faster, requires nvidia-cudnn-cu12):
-DEVICE = "cuda"
-COMPUTE_TYPE = "float16"
-
-# For CPU (slower, more compatible):
-DEVICE = "cpu"
-COMPUTE_TYPE = "int8"
-```
-
-### Change Whisper Model Size
-
-Edit `dictate-daemon.py`:
-
-```python
-# Options: tiny.en, base.en, small.en, medium.en, large-v3
-# Larger = more accurate but slower and more VRAM
-MODEL_SIZE = "base.en"  # Good balance of speed/accuracy
-```
+Whisper runs in `dictate-server.py`, not in the daemon. Its defaults are
+`medium.en` with the device and compute type auto-detected (`int8_float16` on
+CUDA, `int8` on CPU). To change them, set `DEFAULT_MODEL` in
+`dictate-server.py`, or pass `--model`, `--device` or `--compute-type` through
+`SERVER_ARGS` in `install.sh`, then rerun `./install.sh`.
 
 ### Use a GPU on Another Machine
 
-A machine without a GPU can send its recordings to `dictate-server.py` on one
-that has one (Study25 here), and route `--backend local` rewrites to that
-machine's Ollama. The daemon opens an SSH tunnel when a recording starts and
-uses it only if it comes up in time; offline, everything runs locally as
-before. Anthropic rewrites never go through the tunnel.
-
-On the GPU machine:
-
-```bash
-ln -sf ~/dev/dictation/systemd/dictation-server.service ~/.config/systemd/user/
-systemctl --user daemon-reload && systemctl --user enable --now dictation-server
-```
+Every machine runs the Whisper server: `install.sh` installs it as the
+socket-activated user service `dictation-server` (systemd listens on
+127.0.0.1:8765 and starts it on the first request). A machine without a GPU
+can also use a GPU machine's server (Study25 here), and route `--backend local`
+rewrites to that machine's Ollama. The daemon opens an SSH tunnel when a
+recording starts and uses it only if it comes up in time; otherwise this
+machine's server transcribes. Anthropic rewrites never go through the tunnel.
 
 On the client, set `REMOTE_SSH_HOSTS` and `REMOTE_SERVER_HOSTNAME` at the top
 of `dictate-daemon.py` (or `DICTATION_REMOTE_HOSTS=host1,host2`), and
@@ -298,9 +277,10 @@ whether the remote is up. Design and measurements: `dev-notes/remote-gpu.md`.
               ┌───────────────┴───────────────┐
               ↓                               ↓
         [Recording]                    [Transcription]
-     (sounddevice)                   (faster-whisper)
-              ↓                               ↓
-        [Audio file]                  [Apply replacements]
+     (sounddevice)          (dictate-server.py: Study25's
+              ↓              via SSH, else this machine's)
+        [Audio file]                          ↓
+                                      [Apply replacements]
                                               ↓
                                       [Type with xdotool]
 ```
@@ -310,7 +290,7 @@ whether the remote is up. Design and measurements: `dev-notes/remote-gpu.md`.
 The daemon (`dictate-daemon.py`) runs as a background process:
 
 - Listens on Unix socket `/tmp/whisper-dictation/daemon.sock`
-- Keeps Whisper model loaded in memory (~500MB-1GB)
+- Sends recordings to a Whisper server (`dictate-server.py`) rather than loading a model itself
 - Responds to toggle/start/stop/status commands
 
 ### Autostart
@@ -318,8 +298,8 @@ The daemon (`dictate-daemon.py`) runs as a background process:
 A `.desktop` file is installed to `~/.config/autostart/`:
 
 - Daemon starts automatically on GNOME login
-- Model is pre-loaded before you need it
-- First dictation is instant (no loading delay)
+- The Whisper server is a systemd user service: started at login on a GPU
+  machine, and on the first request elsewhere
 
 To disable autostart:
 ```bash
@@ -332,12 +312,12 @@ rm ~/.config/autostart/dictate-daemon-start.desktop
 dictation/
 ├── install.sh                   # Full auto-install script
 ├── setup-shortcut.sh            # GNOME keyboard/autostart setup
-├── dictate-daemon.py            # Main daemon (keeps model loaded)
-├── whisper_core.py              # Model loading shared by daemon and server
-├── remote_backend.py            # On-demand SSH tunnel to a remote GPU
-├── dictate-server.py            # Whisper server for the GPU machine
+├── dictate-daemon.py            # Main daemon (records, sends to a server, types)
+├── dictate-server.py            # Whisper server (every machine runs one)
+├── whisper_core.py              # Model loading and protocol for the server
+├── whisper_client.py            # Server clients: local, and remote over SSH
 ├── start-dictation-server.sh    # Wrapper for the server (CUDA library path)
-├── systemd/                     # User unit for the server
+├── systemd/                     # Socket and service units for the server
 ├── dev-notes/                   # Design notes and tuning logs
 ├── replacements.txt             # Post-transcription fixes (hot-reloaded)
 ├── tests/                       # Unit tests (venv/bin/pytest)

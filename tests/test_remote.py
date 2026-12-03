@@ -1,4 +1,5 @@
-"""Remote transcription: protocol, server handler, tunnel fallback, daemon routing.
+"""Whisper server and its clients: protocol, server handler, socket activation,
+idle exit, the local server client, tunnel fallback, and daemon routing.
 
 The server side runs the real dictate-server.py handler on a loopback port
 with a stub model. SSH is replaced by small shell commands that fail at once
@@ -20,9 +21,9 @@ import soundfile as sf
 
 from conftest import ROOT, dd
 
-import remote_backend
+import whisper_client
 import whisper_core
-from remote_backend import RemoteBackend, RemoteNotReady, RemoteUnavailable
+from whisper_client import LocalServer, RemoteBackend, RemoteNotReady, ServerUnavailable
 
 _spec = importlib.util.spec_from_file_location("dictate_server", ROOT / "dictate-server.py")
 ds = importlib.util.module_from_spec(_spec)
@@ -154,7 +155,7 @@ def test_remote_transcribe_sends_lossless_audio(server, wav):
     service = StubService()
     backend = make_backend(server(service))
     backend.prepare()  # server already answers: no ssh needed
-    segments, info = backend.transcribe(wav, max_wait_s=1.0, beam_size=5, language="en")
+    segments, desc = backend.transcribe(wav, max_wait_s=1.0, beam_size=5, language="en")
     assert backend.spawned == []
     assert segments[0].text.strip() == "hello from the server"
     assert segments[0].words[0].end == 0.4
@@ -227,7 +228,7 @@ def test_protocol_mismatch_falls_back(server, wav):
 
 
 def test_server_on_this_machine_disables_remote(server, wav, monkeypatch):
-    monkeypatch.setattr(remote_backend.socket, "gethostname", lambda: "gpu-box")
+    monkeypatch.setattr(whisper_client.socket, "gethostname", lambda: "gpu-box")
     backend = make_backend(server(StubService(hostname="gpu-box")))
     backend.prepare()
     assert backend.wait_ready(0.5) is False
@@ -237,7 +238,7 @@ def test_server_on_this_machine_disables_remote(server, wav, monkeypatch):
 def test_server_error_is_unavailable_not_not_ready(server, wav):
     backend = make_backend(server(StubService(fail=True)))
     backend.prepare()
-    with pytest.raises(RemoteUnavailable) as e:
+    with pytest.raises(ServerUnavailable) as e:
         backend.transcribe(wav, max_wait_s=0.5)
     assert not isinstance(e.value, RemoteNotReady)
     assert "500" in str(e.value)
@@ -249,21 +250,103 @@ def test_ollama_only_through_our_own_tunnel(server):
     assert backend.ollama_host() is None
 
 
+# --- local server client ------------------------------------------------------
+
+def test_local_server_transcribes(server, wav):
+    local = LocalServer(server(StubService(text="local words")), log=lambda m: None)
+    segments, desc = local.transcribe(wav, beam_size=5)
+    assert segments[0].text.strip() == "local words"
+    assert desc == "medium.en cuda/int8_float16"
+
+
+def test_local_server_not_running_is_unavailable(wav):
+    local = LocalServer(free_port(), log=lambda m: None)
+    with pytest.raises(ServerUnavailable):
+        local.transcribe(wav, beam_size=5)
+
+
+def test_local_server_waits_for_a_loading_model(wav):
+    """Socket activation: the request sits in the backlog until the model is loaded."""
+    import socket
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    sock.listen(8)  # listening (like systemd's socket) but nobody accepts yet
+    port = sock.getsockname()[1]
+
+    def start_late():
+        time.sleep(1.0)  # "model load"
+        httpd = ThreadingHTTPServer(("127.0.0.1", port), ds.make_handler(StubService()),
+                                    bind_and_activate=False)
+        httpd.socket.close()
+        httpd.socket = sock
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        started.append(httpd)
+
+    started = []
+    threading.Thread(target=start_late, daemon=True).start()
+    try:
+        segments, _ = LocalServer(port, log=lambda m: None).transcribe(wav, beam_size=5)
+        assert segments[0].text.strip() == "hello from the server"
+    finally:
+        for httpd in started:
+            httpd.shutdown()
+            httpd.server_close()
+
+
+# --- server process: socket activation and idle exit ------------------------------
+
+def test_systemd_socket_only_when_meant_for_us(monkeypatch):
+    monkeypatch.setenv("LISTEN_PID", "1")  # some other process
+    monkeypatch.setenv("LISTEN_FDS", "1")
+    assert ds.systemd_socket() is None
+    monkeypatch.delenv("LISTEN_PID")
+    assert ds.systemd_socket() is None
+
+
+def test_idle_watch_stops_the_server():
+    service = StubService()
+    service.idle_for = lambda: 5.0
+    stopped = threading.Event()
+    server = SimpleNamespace(shutdown=stopped.set)
+    t = threading.Thread(target=ds.idle_watch, args=(server, service, 0.05), daemon=True)
+    t.start()
+    assert stopped.wait(2.0)
+
+
+def test_requests_count_as_activity():
+    ws = ds.WhisperService.__new__(ds.WhisperService)
+    ws.busy, ws.last_activity, ws.activity_lock = 0, time.monotonic() - 100, threading.Lock()
+    assert ws.idle_for() >= 100
+    ws.begin()
+    assert ws.idle_for() == 0.0  # busy: never idle mid-request
+    ws.end()
+    assert ws.idle_for() < 1.0
+
+
 # --- daemon routing --------------------------------------------------------------
 
-class StubModel:
-    def __init__(self):
+class StubLocal:
+    def __init__(self, fail=False):
         self.calls = 0
+        self.warmed = 0
+        self.fail = fail
 
     def transcribe(self, path, **kwargs):
         self.calls += 1
-        return iter([SimpleNamespace(text=" local text", start=0.0, end=1.0,
-                                     no_speech_prob=0.01, words=[])]), None
+        if self.fail:
+            raise ServerUnavailable("connection refused")
+        return [SimpleNamespace(text=" local text", start=0.0, end=1.0,
+                                no_speech_prob=0.01, words=[])], "medium.en cpu/int8"
+
+    def warm(self):
+        self.warmed += 1
 
 
-def daemon_with(backend):
+def daemon_with(backend, local=None):
     d = dd.DictationDaemon.__new__(dd.DictationDaemon)
-    d.model, d.model_desc, d.last_model_desc = StubModel(), "medium.en cpu/int8", ""
+    d.local = local or StubLocal()
+    d.last_model_desc = ""
+    d._server_warned = False
     d.remote = backend
     return d
 
@@ -274,11 +357,11 @@ def test_daemon_prefers_remote(server, wav):
     d = daemon_with(backend)
     segments, _ = d._transcribe(wav, beam_size=5)
     assert segments[0].text.strip() == "hello from the server"
-    assert d.model.calls == 0
+    assert d.local.calls == 0
     assert d.last_model_desc == "medium.en cuda/int8_float16 @ gpu-box"
 
 
-def test_daemon_falls_back_to_local_on_server_error(server, wav):
+def test_daemon_falls_back_to_local_server_on_remote_error(server, wav):
     backend = make_backend(server(StubService(fail=True)))
     backend.prepare()
     d = daemon_with(backend)
@@ -287,12 +370,19 @@ def test_daemon_falls_back_to_local_on_server_error(server, wav):
     assert d.last_model_desc == "medium.en cpu/int8"
 
 
-def test_daemon_falls_back_to_local_offline(wav):
+def test_daemon_falls_back_to_local_server_offline(wav):
     backend = make_backend(free_port())
     backend.prepare()
     d = daemon_with(backend)
     segments, _ = d._transcribe(wav, remote_wait_s=0.5, beam_size=5)
     assert segments[0].text.strip() == "local text"
+    assert backend.known_down()
+
+
+def test_daemon_without_any_server_raises(wav):
+    d = daemon_with(None, StubLocal(fail=True))
+    with pytest.raises(ServerUnavailable):
+        d._transcribe(wav, beam_size=5)
 
 
 @pytest.mark.parametrize("argv,expected", [

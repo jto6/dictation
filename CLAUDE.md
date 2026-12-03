@@ -9,7 +9,11 @@ This is a voice-to-text dictation solution for Linux that uses OpenAI's Whisper 
 The primary mode is **daemon mode** (`dictate-daemon.py`):
 
 - Runs as a background process
-- Keeps the Whisper model loaded in memory for instant response
+- Never loads Whisper: it sends each recording to a Whisper server
+  (`dictate-server.py`) and applies its own post-filters to the segments
+  that come back. It uses Study25's server through an on-demand SSH tunnel
+  when it can, else this machine's (socket-activated on 127.0.0.1:8765).
+  See `dev-notes/remote-gpu.md`.
 - Communicates via Unix socket at `/tmp/whisper-dictation/daemon.sock`
 - Commands: `start`, `stop`, `toggle`, `status`, `quit`
 
@@ -24,9 +28,9 @@ Alternative modes (less commonly used):
 | File                        | Purpose                                                                   |
 |-----------------------------|---------------------------------------------------------------------------|
 | `dictate-daemon.py`         | Main daemon - handles recording, transcription, typing                    |
-| `whisper_core.py`           | Model loading (CUDA fallback chain) shared by the daemon and server       |
-| `remote_backend.py`         | On-demand SSH tunnel and client for the remote Whisper server and Ollama  |
-| `dictate-server.py`         | Whisper server for the GPU machine (`systemd/dictation-server.service`)   |
+| `dictate-server.py`         | Whisper server; every machine runs one (`systemd/dictation-server.*`)     |
+| `whisper_core.py`           | Model loading (CUDA fallback chain) and the server protocol               |
+| `whisper_client.py`         | Server clients: local, and remote over an on-demand SSH tunnel            |
 | `dev-notes/remote-gpu.md`   | Design of remote transcription and `--backend local` rewrites on Study25  |
 | `start-dictation-daemon.sh` | Wrapper that activates venv and sets up library paths                     |
 | `install.sh`                | Full installation script - creates venv, installs deps, sets up shortcuts |
@@ -37,16 +41,20 @@ Alternative modes (less commonly used):
 
 ## Configuration
 
-All configuration is at the top of `dictate-daemon.py`:
+Daemon configuration is at the top of `dictate-daemon.py`:
 
 ```python
-MODEL_SIZE = "base.en"      # Whisper model: tiny.en, base.en, small.en, medium.en, large-v3
-DEVICE = "cpu"              # "cpu" or "cuda"
-COMPUTE_TYPE = "int8"       # "int8" for CPU, "float16" for GPU
+LOCAL_SERVER_PORT = 8765    # this machine's Whisper server
+REMOTE_SSH_HOSTS = [...]    # GPU machine(s) to tunnel to; see dev-notes/remote-gpu.md
 INITIAL_PROMPT = "..."      # Vocabulary hints for Whisper
 AUDIO_DEVICE = None         # None, index, or name substring ("C930e"); env DICTATION_AUDIO_DEVICE overrides
 HISTORY_ENABLED = True      # dictation history in ~/.local/share/whisper-dictation/
 ```
+
+The model, device and compute type belong to the server: `DEFAULT_MODEL` in
+`dictate-server.py` (`medium.en`), device and compute type auto-detected, and
+overridable with `--model`, `--device`, `--compute-type` through `SERVER_ARGS`
+in `install.sh`.
 
 Text replacements are in `replacements.txt`, not in the code.
 
