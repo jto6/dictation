@@ -136,6 +136,33 @@ less aggressive than faster-whisper's 0.5 / 400ms defaults).
   lasting `LONG_WORD_WARN` (3s) or more. That warning in `daemon.log` is the only
   trace this failure leaves — a 13.6s "it's" was the fingerprint that found it.
 
+### Initial prompt: neutral prose, not a keyword list
+
+`INITIAL_PROMPT` is one domain-neutral sentence ("Hello. This is a transcript of a
+person speaking in full sentences, with proper punctuation and capitalization.").
+Vocabulary correction lives in `replacements.txt`, not in the prompt, because
+dictation here covers journaling and personal talk as well as technical work, and
+a technical prompt biases every session.
+
+- **Why:** with the old prompt, a bare list (`git commit --message, git push, ...,
+  conda,`), `medium.en` skipped 35-60s of ordinary speech in a 194s recording: the
+  first 37.7s and 39.1-74.3s produced no text. VAD, word timestamps, beam size and
+  compute type made no difference; no prompt recovered all 259 words (the old prompt gave 142-146
+  on GPU float16 and CPU int8 alike). `avg_logprob` and `no_speech_prob`
+  looked healthy (-0.17, 0.07), and there was no long-word fingerprint.
+- **Evidence:** speech-bearing VAD chunks left undecoded, 194s clip: old prompt
+  61s (worst run 17s), neutral sentence 24s (2.1s), no prompt 23s (2.1s). On eight
+  other recordings the neutral sentence stayed within 1s of the old prompt except
+  where the old one lost more; the shorter-word dropouts of an empty prompt
+  (20s vs 5s on one 166s clip) did not appear with the neutral sentence.
+  Vocabulary biasing was not measured.
+- **How to spot a recurrence:** the daemon logs `WARNING: no text decoded for
+  A-Bs` when two segments are `SEGMENT_GAP_WARN` (10s) or more apart (silence over
+  8s is already collapsed, so such a gap means skipped speech). The same text is
+  in the history entry's `warnings`.
+- **What to watch:** do not put terse token lists back in the prompt. If a term is
+  persistently misheard, add a `wrong => right` line to `replacements.txt`.
+
 ### Trailing pad: must outlast VAD's min-silence
 
 Before transcription the daemon appends `TAIL_PAD_SECONDS` of silence, derived as

@@ -144,13 +144,19 @@ TAIL_PAD_SECONDS = (VAD_MIN_SILENCE_MS + VAD_SPEECH_PAD_MS) / 1000 + 0.5
 # reliable signal that speech was dropped. Log it rather than fail silently.
 LONG_WORD_WARN = 3.0  # seconds; no real single word lasts this long
 
-# Whisper prompt to bias toward technical/programming vocabulary
-INITIAL_PROMPT = """
-git commit --message, git push, git pull, git checkout, git branch,
-Linux, Ubuntu, Python, JavaScript, TypeScript, Bash, Docker, Kubernetes,
-npm install, pip install, sudo apt, Claude Code, API, JSON, YAML, SQL,
-pytest, mypy, eslint, webpack, venv, virtualenv, conda,
-"""
+# Whisper prompt. Deliberately domain-neutral so journaling, personal talk and
+# non-Linux technical work are not biased toward developer vocabulary; terms you
+# say often go in replacements.txt. Keep it a plain sentence: a bare keyword list
+# made medium.en skip ~35s of ordinary speech in one recording (see "Initial
+# prompt" in CLAUDE.md).
+INITIAL_PROMPT = (
+    "Hello. This is a transcript of a person speaking in full sentences, "
+    "with proper punctuation and capitalization."
+)
+
+# A gap this long between decoded segments cannot be real silence: dead air over
+# LONG_PAUSE_TRIGGER is collapsed before transcription. It means speech was skipped.
+SEGMENT_GAP_WARN = 10.0
 
 # Post-transcription replacements live in replacements.txt next to this script
 # (format and matching rules are documented at the top of that file). The file is
@@ -2392,6 +2398,15 @@ class DictationDaemon:
                     nsp_flag = f" [nsp={nsp:.2f}]" if nsp is not None else ""
                     log(f"  seg {i}: {seg.start:.1f}-{seg.end:.1f}s{gap_flag}{nsp_flag} {seg.text.strip()[:80]}")
                     prev_end = seg.end
+                # Whole stretches the decoder skipped leave no word to inspect, only
+                # a jump between segment times.
+                gap_from = 0.0
+                for seg in segments:
+                    if seg.start - gap_from >= SEGMENT_GAP_WARN:
+                        warnings.append(f"no text for {gap_from:.1f}-{seg.start:.1f}s")
+                        log(f"  WARNING: no text decoded for {gap_from:.1f}-{seg.start:.1f}s "
+                            f"({seg.start - gap_from:.1f}s) - speech was likely dropped here")
+                    gap_from = seg.end
                 # A word stretched over several seconds means the decoder skipped
                 # the audio underneath it (window-end truncation) - speech was
                 # dropped. Surface it; the log is the only trace it leaves.

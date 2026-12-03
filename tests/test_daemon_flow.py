@@ -243,3 +243,19 @@ def test_stale_stage_file_is_not_reused(env, monkeypatch):
     feed(d, tone(2))
     d.stop_recording()
     assert "cleaned_text" not in d.history.recent(1)[0]
+
+
+def test_batch_warns_when_decoder_skips_a_long_stretch(env):
+    d = make_daemon()
+    segs = [SimpleNamespace(text=" first", start=40.0, end=41.0, no_speech_prob=0.01, words=[]),
+            SimpleNamespace(text=" second", start=42.0, end=43.0, no_speech_prob=0.01, words=[])]
+    d.model.transcribe = lambda path, **kw: (iter(segs), None)
+    d.start_recording()
+    feed(d, tone(2))
+    d.stop_recording()
+    entry = d.history.recent(1)[0]
+    assert any("no text for 0.0-40.0s" in w for w in entry["warnings"])
+
+
+def test_initial_prompt_is_prose_not_a_keyword_list():
+    assert dd.INITIAL_PROMPT.count(",") < 8 and "." in dd.INITIAL_PROMPT
