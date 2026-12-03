@@ -20,6 +20,8 @@ _spec.loader.exec_module(dd)
 @pytest.fixture(autouse=True)
 def _isolate(tmp_path, monkeypatch):
     monkeypatch.setattr(dd, "LOG_FILE", tmp_path / "daemon.log")
+    # Never open a real SSH tunnel from a test; test_remote.py builds its own backend.
+    monkeypatch.setattr(dd, "REMOTE_ENABLED", False)
     monkeypatch.setattr(dd, "notify", lambda *a, **k: None)
     monkeypatch.setattr(dd, "print", lambda *a, **k: None, raising=False)
 

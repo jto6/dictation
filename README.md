@@ -266,6 +266,26 @@ Edit `dictate-daemon.py`:
 MODEL_SIZE = "base.en"  # Good balance of speed/accuracy
 ```
 
+### Use a GPU on Another Machine
+
+A machine without a GPU can send its recordings to `dictate-server.py` on one
+that has one (Study25 here), and route `--backend local` rewrites to that
+machine's Ollama. The daemon opens an SSH tunnel when a recording starts and
+uses it only if it comes up in time; offline, everything runs locally as
+before. Anthropic rewrites never go through the tunnel.
+
+On the GPU machine:
+
+```bash
+ln -sf ~/dev/dictation/systemd/dictation-server.service ~/.config/systemd/user/
+systemctl --user daemon-reload && systemctl --user enable --now dictation-server
+```
+
+On the client, set `REMOTE_SSH_HOSTS` and `REMOTE_SERVER_HOSTNAME` at the top
+of `dictate-daemon.py` (or `DICTATION_REMOTE_HOSTS=host1,host2`), and
+`DICTATION_REMOTE=0` to turn it off. `./start-dictation-daemon.sh status` shows
+whether the remote is up. Design and measurements: `dev-notes/remote-gpu.md`.
+
 ## How It Works
 
 ### Architecture
@@ -313,6 +333,12 @@ dictation/
 ├── install.sh                   # Full auto-install script
 ├── setup-shortcut.sh            # GNOME keyboard/autostart setup
 ├── dictate-daemon.py            # Main daemon (keeps model loaded)
+├── whisper_core.py              # Model loading shared by daemon and server
+├── remote_backend.py            # On-demand SSH tunnel to a remote GPU
+├── dictate-server.py            # Whisper server for the GPU machine
+├── start-dictation-server.sh    # Wrapper for the server (CUDA library path)
+├── systemd/                     # User unit for the server
+├── dev-notes/                   # Design notes and tuning logs
 ├── replacements.txt             # Post-transcription fixes (hot-reloaded)
 ├── tests/                       # Unit tests (venv/bin/pytest)
 ├── TODO.md                      # Planned features

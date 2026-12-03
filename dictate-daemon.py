@@ -36,7 +36,12 @@ if (__name__ == "__main__" and (_VENV_DIR / "bin" / "python3").exists()
 import numpy as np
 import sounddevice as sd
 import soundfile as sf
-from faster_whisper import WhisperModel
+
+# Sibling modules. The tests load this file by path, so the repo directory is
+# not necessarily on sys.path.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import whisper_core  # noqa: E402
+from remote_backend import RemoteBackend, RemoteNotReady, RemoteUnavailable  # noqa: E402
 
 # Configuration
 SAMPLE_RATE = 16000
@@ -47,6 +52,21 @@ CHANNELS = 1
 MODEL_SIZE = "medium.en"  # "auto", "tiny.en", "base.en", "small.en", "medium.en", "large-v3"
 DEVICE = "auto"  # "auto", "cuda", or "cpu"
 COMPUTE_TYPE = "auto"  # "auto", "int8_float16", "float16", "float32", "int8" (auto picks int8_float16 on GPU)
+
+# Remote transcription and rewriting on a GPU machine (dev-notes/remote-gpu.md).
+# When a recording starts, the daemon opens an SSH tunnel to the first reachable
+# host below and sends the audio to dictate-server.py there; `--backend local`
+# rewrites go to that machine's Ollama. Whenever the tunnel isn't up in time,
+# everything runs locally exactly as before.
+#   DICTATION_REMOTE=0              disables remote use on this machine
+#   DICTATION_REMOTE_HOSTS=a,b      overrides REMOTE_SSH_HOSTS (ssh config names)
+REMOTE_ENABLED = True
+REMOTE_SSH_HOSTS = ["Study25ext", "Study25"]  # internet first: a LAN name lookup away from home takes ~4s to fail
+REMOTE_SERVER_HOSTNAME = "Study25"   # the server's own machine never tunnels to itself
+REMOTE_WHISPER_PORT = 18765          # local end of the tunnel to the server's port 8765
+REMOTE_OLLAMA_PORT = 21434           # local end of the tunnel to the server's Ollama (11434)
+REMOTE_BATCH_WAIT_S = 1.5            # batch: wait this long for a still-connecting tunnel
+REMOTE_STREAMING_WAIT_S = 0.0        # streaming: never delay a phrase for the tunnel
 
 # Audio input device:
 #   None   - system default input
@@ -1701,176 +1721,25 @@ def _paste_x11(text: str):
     _xdotool_type(text)
 
 
-def get_gpu_vram_mb():
-    """Get total and available GPU VRAM in MB using nvidia-smi.
-
-    Returns:
-        tuple: (total_mb, available_mb) - both 0 if query fails
-    """
-    try:
-        result = subprocess.run(
-            ["nvidia-smi", "--query-gpu=memory.total,memory.free", "--format=csv,noheader,nounits"],
-            capture_output=True,
-            text=True,
-            timeout=5
-        )
-        if result.returncode == 0:
-            # Get first GPU's VRAM (format: "total, free")
-            parts = result.stdout.strip().split('\n')[0].split(',')
-            total = int(parts[0].strip())
-            free = int(parts[1].strip())
-            return total, free
-    except Exception:
-        pass
-    return 0, 0
+def uses_ollama_backend(argv: list) -> bool:
+    """True if a post-cmd argv selects llm-rewrite's Ollama backend."""
+    for i, arg in enumerate(argv):
+        if arg == "--backend=local" or (arg == "--backend" and argv[i + 1:i + 2] == ["local"]):
+            return True
+    return False
 
 
-# Model hierarchy from largest to smallest (for fallback)
-MODEL_HIERARCHY = ["large-v3", "medium.en", "small.en", "base.en", "tiny.en"]
-
-# Approximate VRAM requirements in MB (float16)
-MODEL_VRAM_REQUIREMENTS = {
-    "large-v3": 5000,   # ~5GB
-    "medium.en": 2500,  # ~2.5GB
-    "small.en": 1500,   # ~1.5GB
-    "base.en": 1000,    # ~1GB
-    "tiny.en": 500,     # ~0.5GB
-}
-
-
-def select_model_for_vram(vram_mb: int, device: str) -> str:
-    """Select the best Whisper model based on available VRAM.
-
-    Prefers English-only (.en) models since they're optimized for English
-    and more VRAM-efficient. The multilingual large-v3 is only ~15% better
-    than medium.en for English, but uses 2x the VRAM - not worth it unless
-    VRAM is truly abundant.
-
-    Approximate VRAM usage (float16):
-    - large-v3:  ~5GB  (1550M params, multilingual)
-    - medium.en: ~2.5GB (769M params, English-optimized)
-    - small.en:  ~1.5GB (244M params, English-optimized)
-    - base.en:   ~1GB   (74M params, English-optimized)
-
-    English Word Error Rate (lower is better):
-    - large-v3:  ~2.5%
-    - medium.en: ~2.9%
-    - small.en:  ~3.4%
-    - base.en:   ~4.3%
-    """
-    if device == "cpu":
-        # For CPU, use base.en as default (good balance of speed/quality)
-        return "base.en"
-
-    # Thresholds based on available VRAM with ~1.5x headroom for inference buffers
-    # Model requirements: large-v3 ~5GB, medium.en ~2.5GB, small.en ~1.5GB, base.en ~1GB
-    if vram_mb >= 13000:   # 13GB+: only try if VRAM is excessive! large-v3 (5GB + headroom)
-        return "large-v3"
-    elif vram_mb >= 4000:  # 4GB+: medium.en (2.5GB + headroom)
-        return "medium.en"
-    elif vram_mb >= 2500:  # 2.5GB+: small.en (1.5GB + headroom)
-        return "small.en"
-    elif vram_mb >= 1500:  # 1.5GB+: base.en (1GB + headroom)
-        return "base.en"
-    else:
-        return "tiny.en"
-
-
-def get_model_fallback_chain(starting_model: str) -> list:
-    """Get list of models to try, starting from given model down to smallest.
-
-    Returns models from starting_model down through the hierarchy,
-    allowing graceful degradation when VRAM is tight.
-    """
-    try:
-        start_idx = MODEL_HIERARCHY.index(starting_model)
-        return MODEL_HIERARCHY[start_idx:]
-    except ValueError:
-        # Unknown model, just return it alone
-        return [starting_model]
-
-
-def detect_best_config():
-    """Auto-detect best device, compute type, and model size configuration."""
-    import ctranslate2
-
-    device = DEVICE
-    compute_type = COMPUTE_TYPE
-    model_size = MODEL_SIZE
-
-    # Determine device
-    if device == "auto":
-        if ctranslate2.get_cuda_device_count() > 0:
-            device = "cuda"
-            log("CUDA detected")
-        else:
-            device = "cpu"
-            log("No CUDA, using CPU")
-
-    # Determine compute type
-    if compute_type == "auto":
-        if device == "cpu":
-            compute_type = "int8"  # Best for CPU
-        else:
-            # For CUDA, prefer int8_float16: same speed as float16 but more
-            # robust beam-search decisions. Observed float16 (and even float32)
-            # silently dropping a phrase around a pause that int8_float16 keeps.
-            compute_type = "int8_float16"
-
-    # Determine model size based on available VRAM (not total)
-    if model_size == "auto":
-        total_vram, available_vram = get_gpu_vram_mb()
-        if total_vram > 0:
-            log(f"GPU VRAM: {available_vram} MB available / {total_vram} MB total")
-        # Use available VRAM for model selection, not total
-        model_size = select_model_for_vram(available_vram, device)
-        log(f"Auto-selected model: {model_size}")
-
-    return device, compute_type, model_size
-
-
-def validate_model(model, device, compute_type):
-    """Quick validation that model produces sensible output."""
-    if device == "cpu":
-        return True  # CPU always works
-
-    # Generate 1 second of silence and transcribe
-    # A working model should return empty or near-empty result quickly
-    silence = np.zeros(SAMPLE_RATE, dtype=np.float32)
-    temp_file = STATE_DIR / "validation.wav"
-
-    try:
-        sf.write(str(temp_file), silence, SAMPLE_RATE)
-
-        # Warm-up pass: CUDA/cuDNN compiles optimized kernels on first run,
-        # which can take several seconds. Run once untimed to trigger JIT
-        # compilation before the actual validation.
-        log(f"Warming up {device}/{compute_type}...")
-        list(model.transcribe(str(temp_file), language="en", vad_filter=False)[0])
-
-        # Now run the timed validation
-        start = time.time()
-        segments, _ = model.transcribe(str(temp_file), language="en", vad_filter=False)
-        result = " ".join(seg.text for seg in segments).strip()
-        elapsed = time.time() - start
-
-        # Validation criteria:
-        # - Should complete in reasonable time (< 5s for 1s of audio)
-        # - Result should be short (silence shouldn't produce long text)
-        if elapsed > 5.0:
-            log(f"Validation failed: too slow ({elapsed:.1f}s)")
-            return False
-        if len(result) > 50:
-            log(f"Validation failed: garbage output ({len(result)} chars)")
-            return False
-
-        log(f"Validation passed ({elapsed:.2f}s)")
-        return True
-    except Exception as e:
-        log(f"Validation failed: {e}")
-        return False
-    finally:
-        temp_file.unlink(missing_ok=True)
+def make_remote_backend():
+    """The RemoteBackend for this machine, or None if remote use is off here."""
+    if not REMOTE_ENABLED or os.environ.get("DICTATION_REMOTE", "1") == "0":
+        return None
+    if socket.gethostname().lower() == REMOTE_SERVER_HOSTNAME.lower():
+        return None  # this is the GPU machine; its local model is the fast one
+    hosts_env = os.environ.get("DICTATION_REMOTE_HOSTS")
+    hosts = [h.strip() for h in hosts_env.split(",") if h.strip()] if hosts_env is not None else REMOTE_SSH_HOSTS
+    if not hosts:
+        return None
+    return RemoteBackend(hosts, REMOTE_WHISPER_PORT, REMOTE_OLLAMA_PORT, log=log)
 
 
 class DictationDaemon:
@@ -1912,93 +1781,41 @@ class DictationDaemon:
         self._status_logged = False
 
         self.model_desc = ""  # e.g. "medium.en cuda/int8_float16", for history
+        self.last_model_desc = ""  # model that transcribed the latest recording (remote or local)
+        self.remote = make_remote_backend()
         self.history = History(HISTORY_DIR) if HISTORY_ENABLED else None
 
         # Window that was focused when batch recording started. Used to refocus
         # before pasting so the user can switch windows during slow AI rewrites.
         self.target_window_id: str | None = None
 
-    def _transcribe_with_cpu_fallback(self, audio_file, **kwargs):
-        """Run model.transcribe, retrying on CPU if CUDA runs out of memory."""
-        try:
-            segments, info = self.model.transcribe(str(audio_file), **kwargs)
-            return list(segments), info
-        except Exception as e:
-            if "out of memory" not in str(e).lower():
-                raise
-            log(f"CUDA OOM during transcription, retrying on CPU...")
-            cpu_model = WhisperModel(MODEL_SIZE, device="cpu", compute_type="int8")
-            segments, info = cpu_model.transcribe(str(audio_file), **kwargs)
-            return list(segments), info
+    def _transcribe(self, audio_file, *, remote_wait_s: float = REMOTE_BATCH_WAIT_S, **kwargs):
+        """Transcribe audio_file; returns (segments as a list, info).
+
+        Uses the remote server when its tunnel is up (waiting at most
+        remote_wait_s for one that is still connecting), else the local model.
+        """
+        if self.remote is not None:
+            try:
+                result = self.remote.transcribe(audio_file, max_wait_s=remote_wait_s, **kwargs)
+                self.last_model_desc = self.remote.server_desc
+                return result
+            except RemoteNotReady:
+                pass  # offline or backing off; the backend logged it once
+            except RemoteUnavailable as e:
+                log(f"Remote transcription failed ({e}); transcribing locally")
+        self.last_model_desc = self.model_desc
+        return self._transcribe_local(audio_file, **kwargs)
+
+    def _transcribe_local(self, audio_file, **kwargs):
+        """Transcribe with this machine's model (CPU retry on CUDA OOM)."""
+        return whisper_core.transcribe_with_cpu_fallback(
+            self.model, MODEL_SIZE, audio_file, log, **kwargs)
 
     def load_model(self):
-        """Load Whisper model with auto-detection and fallback.
-
-        Fallback strategy:
-        1. Start with model selected based on available VRAM
-        2. Try float16, then float32 for that model on CUDA
-        3. If both fail (likely OOM), try the next smaller model on CUDA
-        4. Repeat until base.en is tried
-        5. Only fall back to CPU as last resort
-        """
-        start = time.time()
-
-        device, compute_type, model_size = detect_best_config()
-        log(f"Loading Whisper model '{model_size}'...")
-
-        if device == "cuda":
-            # Build fallback chain: try progressively smaller models on GPU
-            # before falling back to CPU
-            model_chain = get_model_fallback_chain(model_size)
-
-            for model_name in model_chain:
-                # int8_float16 first (same speed as float16, fewer dropped words),
-                # then float16, then float32 as compatibility fallbacks.
-                for ct in ["int8_float16", "float16", "float32"]:
-                    try:
-                        log(f"Trying {model_name} on cuda/{ct}...")
-                        model = WhisperModel(model_name, device="cuda", compute_type=ct)
-
-                        if validate_model(model, "cuda", ct):
-                            self.model = model
-                            self.model_desc = f"{model_name} cuda/{ct}"
-                            log(f"Model loaded in {time.time() - start:.2f}s (model={model_name}, device=cuda, compute={ct})")
-                            return
-                        else:
-                            log(f"Config cuda/{ct} failed validation, trying next...")
-                    except Exception as e:
-                        error_msg = str(e).lower()
-                        if "out of memory" in error_msg or "oom" in error_msg:
-                            log(f"CUDA OOM with {model_name}/{ct}, trying smaller model...")
-                            break  # Skip float32, go straight to smaller model
-                        log(f"Failed to load {model_name} with cuda/{ct}: {e}")
-                        continue
-
-            # All CUDA attempts failed, fall back to CPU
-            log("All CUDA configurations failed, falling back to CPU...")
-            try:
-                # Use base.en for CPU (good speed/quality balance)
-                model = WhisperModel("base.en", device="cpu", compute_type="int8")
-                if validate_model(model, "cpu", "int8"):
-                    self.model = model
-                    self.model_desc = "base.en cpu/int8"
-                    log(f"Model loaded in {time.time() - start:.2f}s (model=base.en, device=cpu, compute=int8)")
-                    return
-            except Exception as e:
-                log(f"CPU fallback failed: {e}")
-        else:
-            # CPU mode - just try the requested configuration
-            try:
-                model = WhisperModel(model_size, device=device, compute_type=compute_type)
-                if validate_model(model, device, compute_type):
-                    self.model = model
-                    self.model_desc = f"{model_size} {device}/{compute_type}"
-                    log(f"Model loaded in {time.time() - start:.2f}s (model={model_size}, device={device}, compute={compute_type})")
-                    return
-            except Exception as e:
-                log(f"Failed to load model: {e}")
-
-        raise RuntimeError("Could not load model with any configuration")
+        """Load this machine's Whisper model (see whisper_core.load_whisper_model)."""
+        self.model, self.model_desc = whisper_core.load_whisper_model(
+            MODEL_SIZE, DEVICE, COMPUTE_TYPE, STATE_DIR, log)
 
     def audio_callback(self, indata, frames, time_info, status):
         """Audio stream callback."""
@@ -2082,8 +1899,9 @@ class DictationDaemon:
                     recent_context = self.previous_text[-100:].strip()
                     context_prompt = f"{INITIAL_PROMPT}\n{recent_context}"
 
-                segments, _ = self._transcribe_with_cpu_fallback(
+                segments, _ = self._transcribe(
                     temp_file,
+                    remote_wait_s=REMOTE_STREAMING_WAIT_S,
                     beam_size=5,
                     language="en",
                     vad_filter=True,
@@ -2137,6 +1955,7 @@ class DictationDaemon:
             self.session_audio = []
             self.previous_text = ""  # Reset context for new recording session
             self.session_peak = 0.0
+            self.last_model_desc = ""
             self.last_audio_time = None
             self.mic_warned = False
             self._status_logged = False
@@ -2179,6 +1998,9 @@ class DictationDaemon:
             self.recording_id += 1
             threading.Thread(target=self._mic_watchdog, args=(self.recording_id,),
                              daemon=True).start()
+            if self.remote is not None:
+                # Connect while the user speaks, so the tunnel is ready at stop.
+                threading.Thread(target=self.remote.prepare, daemon=True).start()
 
             # Start streaming transcription worker if in streaming mode
             if self.streaming_mode:
@@ -2370,7 +2192,7 @@ class DictationDaemon:
                 word_timestamps=True,  # Prevents skipping speech in long segments
                 hallucination_silence_threshold=None,  # Disabled: was dropping real speech after pauses
             )
-            segments, _ = self._transcribe_with_cpu_fallback(
+            segments, _ = self._transcribe(
                 AUDIO_FILE,
                 vad_filter=True,
                 vad_parameters=dict(
@@ -2385,7 +2207,7 @@ class DictationDaemon:
             # was said. Fall back to decoding the untrimmed audio.
             if not any(seg.text.strip() for seg in segments):
                 log("VAD returned no speech, retrying without it")
-                segments, _ = self._transcribe_with_cpu_fallback(
+                segments, _ = self._transcribe(
                     AUDIO_FILE, vad_filter=False, **transcribe_opts
                 )
             if segments:
@@ -2489,7 +2311,7 @@ class DictationDaemon:
                 "duration_s": round(len(audio) / SAMPLE_RATE, 2) if audio is not None else 0.0,
                 "status": status,
                 "text": text,
-                "model": self.model_desc,
+                "model": self.last_model_desc or self.model_desc,
                 "input": self.device_name,
                 "peak": round(self.session_peak, 5),
             }
@@ -2616,6 +2438,15 @@ class DictationDaemon:
         # bulletize writes its cleanup-stage output here (see BULLETIZE_CLEANED_OUT).
         STAGE_FILE.unlink(missing_ok=True)
         env["BULLETIZE_CLEANED_OUT"] = str(STAGE_FILE)
+        # `--backend local` means Ollama. Use the GPU machine's through the
+        # tunnel when it is up; otherwise leave OLLAMA_HOST alone, which is the
+        # behavior from before remote support (this machine's Ollama). The
+        # Anthropic backend never involves the remote machine.
+        if self.remote is not None and uses_ollama_backend(cmd):
+            ollama = self.remote.ollama_host()
+            if ollama:
+                env["OLLAMA_HOST"] = ollama
+                log(f"Rewrite via remote Ollama ({self.remote.server_desc or 'tunnel'})")
         try:
             notify(f"✏️ Rewriting ({label})...", "low")
             # Use --stdin to pipe text directly; avoids wl-copy blocking on clipboard write.
@@ -2713,8 +2544,9 @@ class DictationDaemon:
             elif data == "status":
                 mode = self.get_mode()
                 state = "Recording" if self.recording else "Idle"
+                remote = f", {self.remote.status()}" if self.remote is not None else ""
                 response = (f"{state} ({mode} mode, "
-                            f"post={self.get_batch_post_cmd()})")
+                            f"post={self.get_batch_post_cmd()}{remote})")
             elif data == "mode":
                 response = self.toggle_mode()
             elif data.startswith("post-cmd "):
@@ -2812,6 +2644,8 @@ class DictationDaemon:
                     log(f"Server error: {e}")
 
         # Cleanup
+        if self.remote is not None:
+            self.remote.close()
         server.close()
         SOCKET_PATH.unlink(missing_ok=True)
         PID_FILE.unlink(missing_ok=True)

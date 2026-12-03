@@ -24,6 +24,10 @@ Alternative modes (less commonly used):
 | File                        | Purpose                                                                   |
 |-----------------------------|---------------------------------------------------------------------------|
 | `dictate-daemon.py`         | Main daemon - handles recording, transcription, typing                    |
+| `whisper_core.py`           | Model loading (CUDA fallback chain) shared by the daemon and server       |
+| `remote_backend.py`         | On-demand SSH tunnel and client for the remote Whisper server and Ollama  |
+| `dictate-server.py`         | Whisper server for the GPU machine (`systemd/dictation-server.service`)   |
+| `dev-notes/remote-gpu.md`   | Design of remote transcription and `--backend local` rewrites on Study25  |
 | `start-dictation-daemon.sh` | Wrapper that activates venv and sets up library paths                     |
 | `install.sh`                | Full installation script - creates venv, installs deps, sets up shortcuts |
 | `setup-shortcut.sh`         | GNOME-specific keyboard shortcut and autostart setup                      |
@@ -54,7 +58,7 @@ with the repo so every machine running this tool shares the same context.
 ### GPU compute type: `int8_float16` (WATCH)
 
 On CUDA the daemon prefers `int8_float16` over `float16` (see `detect_best_config`
-and the CUDA load fallback chain in `dictate-daemon.py`).
+and the CUDA load fallback chain in `whisper_core.py`).
 
 - **Why:** with `float16`, `medium.en` silently dropped a spoken phrase
   ("effective at communicating") around a pause. `int8_float16` kept it at
