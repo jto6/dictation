@@ -697,6 +697,71 @@ def notify(message: str, urgency: str = "normal"):
         pass
 
 
+# Variables that tie a process to the graphical session. A daemon started over
+# SSH has none of the display ones and XDG_SESSION_TYPE=tty, so every xdotool,
+# xclip and wl-copy call fails. These are copied from the systemd user manager,
+# where GNOME (and most other desktops) import them at login.
+GRAPHICAL_ENV_VARS = (
+    "DISPLAY", "XAUTHORITY", "WAYLAND_DISPLAY",
+    "XDG_SESSION_TYPE", "XDG_CURRENT_DESKTOP",
+)
+
+
+def has_graphical_env(env=None) -> bool:
+    """True if env names a display that typing and pasting can reach."""
+    env = os.environ if env is None else env
+    session_type = env.get("XDG_SESSION_TYPE", "").lower()
+    if session_type == "wayland":
+        return bool(env.get("WAYLAND_DISPLAY"))
+    if session_type == "x11":
+        return bool(env.get("DISPLAY"))
+    return False
+
+
+def _systemd_user_env() -> dict:
+    """The systemd user manager's environment, or {} if it can't be read."""
+    try:
+        out = subprocess.run(
+            ["systemctl", "--user", "show-environment"],
+            capture_output=True, text=True, timeout=2,
+        ).stdout
+    except Exception:
+        return {}
+    env = {}
+    for line in out.splitlines():
+        key, sep, value = line.partition("=")
+        if sep:
+            env[key] = value
+    return env
+
+
+def adopt_graphical_env() -> bool:
+    """Make sure the daemon can reach the desktop; adopt the session's env if not.
+
+    Returns True when a usable display is set afterwards. Called at startup and
+    before every paste, so a daemon started before login recovers once the
+    user logs in.
+    """
+    if has_graphical_env():
+        return True
+    session = _systemd_user_env()
+    if not has_graphical_env(session):
+        return False
+    adopted = {k: session[k] for k in GRAPHICAL_ENV_VARS if k in session}
+    os.environ.update(adopted)
+    log("No graphical session in the daemon's environment (started over SSH?); "
+        "adopted it from the systemd user manager: "
+        + ", ".join(f"{k}={v}" for k, v in adopted.items()))
+    return True
+
+
+NO_DISPLAY_MESSAGE = (
+    "no graphical session: DISPLAY and WAYLAND_DISPLAY are unset and the "
+    "systemd user manager has none either, so text cannot be typed. "
+    "Restart the daemon from the desktop session"
+)
+
+
 def play_sound(sound_name: str):
     """Play a system sound for audio feedback."""
     sound_path = f"/usr/share/sounds/freedesktop/stereo/{sound_name}.oga"
@@ -1254,6 +1319,12 @@ def type_text(text: str, target_window_id: str | None = None):
     currently focused window, activate the target, paste, then restore focus.
     """
     if not text:
+        return
+
+    if not adopt_graphical_env():
+        log(f"WARNING: {NO_DISPLAY_MESSAGE}. Not typed ({len(text)} chars): {text}")
+        notify("Cannot type: no graphical session. Restart the daemon from the desktop; "
+               "'repaste' recovers this dictation.", "critical")
         return
 
     saved_focus_id: str | None = None
@@ -2620,6 +2691,9 @@ class DictationDaemon:
         # Save PID
         with open(PID_FILE, "w") as f:
             f.write(str(os.getpid()))
+
+        if not adopt_graphical_env():
+            log(f"WARNING: {NO_DISPLAY_MESSAGE}. Will retry before each paste.")
 
         # No model to load: Whisper runs in dictate-server.py (LOCAL_SERVER_PORT,
         # socket-activated, so it starts on the first request).

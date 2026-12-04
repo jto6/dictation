@@ -227,6 +227,18 @@ paths.
 - **Keep it tiny:** it runs in the gnome-shell process, where a fault takes down
   the whole session. One method, one property read, no signals, no timers.
 
+### Started over SSH: adopt the desktop session's display
+
+A daemon started from an SSH shell inherits `XDG_SESSION_TYPE=tty` and no
+`DISPLAY`/`XAUTHORITY`, so every `xdotool`/`xclip` call fails and each dictation
+ends in `Paste error ... returned non-zero exit status 1`. `adopt_graphical_env`
+copies the display variables (`GRAPHICAL_ENV_VARS`) from
+`systemctl --user show-environment`, where GNOME imports them at login. It runs
+at startup and again before every paste, so a daemon started before login
+recovers once the user logs in. If no session exists anywhere, the daemon logs
+`WARNING: no graphical session` and skips the paste; the text is still in the
+history for `repaste`.
+
 ### ydotool 0.x vs 1.x `key` syntax
 
 `ydotool key` changed syntax at 1.0: 1.x takes `keycode:state` pairs (`29:1`
