@@ -7,6 +7,21 @@ import pytest
 from conftest import dd
 
 
+class TestOneLineForTerminal:
+    def test_single_line_unchanged(self):
+        assert dd._one_line_for_terminal("Just one line.") == "Just one line."
+
+    def test_paragraphs_and_bullets_joined(self):
+        text = ("There are two things:\n\n- The linker fails.\n\t- On big images.\n"
+                "- A board is off.\n\nThat's all.")
+        assert dd._one_line_for_terminal(text) == (
+            "There are two things: The linker fails. On big images. "
+            "A board is off. That's all.")
+
+    def test_keeps_hyphens_inside_a_line(self):
+        assert dd._one_line_for_terminal("a - b\nc") == "a - b c"
+
+
 @pytest.fixture
 def x11_terminal(monkeypatch):
     """A focused Ghostty window on X11; records every command run."""
@@ -74,3 +89,19 @@ def test_unreadable_clipboard_still_pastes(x11_terminal, monkeypatch):
     assert ["xdotool", "key", "--clearmodifiers", "ctrl+shift+v"] in argvs
     assert not any(a[:2] == ["xdotool", "type"] for a in argvs)
     assert ["xdotool", "key", "--clearmodifiers", "Return"] not in argvs
+
+
+def test_terminal_fallback_types_one_line(x11_terminal, monkeypatch):
+    """If the paste itself fails, the typed fallback sends no Enter."""
+    typed = []
+    monkeypatch.setattr(dd, "_xdotool_type", typed.append)
+    fake_run = dd.subprocess.run
+
+    def failing_paste(argv, **kwargs):
+        if argv == ["xdotool", "key", "--clearmodifiers", "ctrl+shift+v"]:
+            raise subprocess.CalledProcessError(1, argv)
+        return fake_run(argv, **kwargs)
+
+    monkeypatch.setattr(dd.subprocess, "run", failing_paste)
+    dd._paste_x11("Point one.\n\n- Item.")
+    assert typed == ["Point one. Item."]

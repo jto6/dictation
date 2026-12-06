@@ -1591,6 +1591,21 @@ def _save_clipboard(argv: list) -> bytes | None:
     return r.stdout if r.returncode == 0 else None
 
 
+def _one_line_for_terminal(text: str) -> str:
+    """Text to type into a terminal when clipboard paste has failed.
+
+    Typed keystrokes can't carry a literal newline: each one is Enter, which
+    runs a shell command or submits a Claude Code prompt early, and there is
+    no key that inserts a newline in every terminal program (Claude Code
+    takes Shift+Enter, a shell does not). So join the lines, dropping the
+    bullet markers, and keep every word.
+    """
+    if "\n" not in text:
+        return text
+    lines = (re.sub(r"^\s*- ", "", line).strip() for line in text.split("\n"))
+    return " ".join(line for line in lines if line)
+
+
 def _paste_wayland(text: str):
     """Paste text on Wayland, using clipboard paste for terminals and ydotool type otherwise.
 
@@ -1655,8 +1670,9 @@ def _paste_wayland(text: str):
                 wl_proc.terminate()
 
         # Terminal clipboard paste failed — ydotool type directly
-        log("paste: terminal clipboard failed, falling back to _ydotool_type")
-        _ydotool_type(text)
+        log("paste: terminal clipboard failed, falling back to _ydotool_type"
+            " on one line")
+        _ydotool_type(_one_line_for_terminal(text))
         return
 
     # Non-terminal: try xdotool type first — it handles \t and \n correctly and
@@ -1797,6 +1813,12 @@ def _paste_x11(text: str):
         finally:
             if xclip_proc is not None:
                 xclip_proc.terminate()
+
+    if is_terminal:
+        log("paste: terminal clipboard failed, falling back to _xdotool_type"
+            " on one line")
+        _xdotool_type(_one_line_for_terminal(text))
+        return
 
     # Other apps: xdotool type with \n → Return (avoids XK_Linefeed/Ctrl+J)
     log(f"paste: other app ({win_class}), using _xdotool_type")
