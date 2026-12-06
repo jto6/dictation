@@ -78,3 +78,7 @@ RP message => RPMsg
 Escort => S-Core
 Renaissance => Renesas
 Oren => Orin
+Dr. Clime => Dr. Climb
+Dr. Groh => Dr. Grow
+"dash " => -
+"dash dash " => --
