@@ -1,6 +1,6 @@
 #!/bin/bash
 # Wrapper to start/toggle the dictation daemon
-# Usage: start-dictation-daemon.sh [start|stop|toggle|mode|status]
+# Usage: start-dictation-daemon.sh [start|stop|toggle|pause|mode|status]
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR"

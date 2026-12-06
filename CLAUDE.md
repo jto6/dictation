@@ -15,7 +15,7 @@ The primary mode is **daemon mode** (`dictate-daemon.py`):
   when it can, else this machine's (socket-activated on 127.0.0.1:8765).
   See `dev-notes/remote-gpu.md`.
 - Communicates via Unix socket at `/tmp/whisper-dictation/daemon.sock`
-- Commands: `start`, `stop`, `toggle`, `status`, `quit`
+- Commands: `start`, `stop`, `toggle`, `pause`, `status`, `quit`
 
 Alternative modes (less commonly used):
 
@@ -285,6 +285,15 @@ one frame at a time with its LSTM state carried across calls). The fixed
   still counts from the phrase close, so `PAUSE_PUNCTUATION_THRESHOLD` keeps
   its meaning.
 - **Batch mode is unchanged.** This only affects streaming segmentation.
+
+### Pause keeps one recording
+
+`pause` (Super+C) stops the input stream but leaves `recording` True, so the
+audio on both sides of an interruption is transcribed and rewritten together.
+That is the point: `text-clean -structure` should lay out the whole dictation,
+not each piece. `toggle` while paused finishes the dictation. The stream is
+stopped rather than closed, the mic watchdog ignores paused time, and resuming
+re-prepares the Whisper server, since a long pause outlives the SSH tunnel.
 
 ### Mic health: say "mic problem", not "no speech"
 

@@ -99,6 +99,10 @@ MIC_STALL_SECONDS = 3.0       # warn if no audio callbacks arrive for this long
 DEAD_MIC_PEAK = 1e-4          # peak below this is digital silence (muted / wrong input)
 DEAD_MIC_CHECK_SECONDS = 3.0  # how long of digital silence before warning mid-recording
 
+# Silence inserted where a paused recording resumes, so Whisper hears a gap
+# between sentences rather than two voices spliced mid-breath.
+PAUSE_JOIN_SECONDS = 0.5
+
 # Dictation history: every recording is appended to history.jsonl (text, timing,
 # warnings), and its raw audio is kept as FLAC for HISTORY_AUDIO_DAYS so a lost
 # or mis-pasted dictation can be recovered (`history`, `repaste`) or re-tested.
@@ -1849,6 +1853,7 @@ def make_remote_backend():
 class DictationDaemon:
     def __init__(self):
         self.recording = False
+        self.paused = False  # only while recording: mic stopped, audio so far kept
         self.audio_data = []
         self.stream = None
         self.running = True
@@ -1879,6 +1884,7 @@ class DictationDaemon:
         self.device_name = ""
         self.recording_id = 0
         self.last_audio_time = None
+        self.resumed_at = 0.0  # monotonic time of the last resume, 0 = never paused
         self.session_peak = 0.0
         self.mic_warned = False
         self._status_logged = False
@@ -1920,7 +1926,7 @@ class DictationDaemon:
 
     def audio_callback(self, indata, frames, time_info, status):
         """Audio stream callback."""
-        if not self.recording:
+        if not self.recording or self.paused:
             return
 
         audio_chunk = indata.copy()
@@ -2061,6 +2067,8 @@ class DictationDaemon:
             self.last_model_desc = ""
             self._server_warned = False
             self.last_audio_time = None
+            self.resumed_at = 0.0
+            self.paused = False
             self.mic_warned = False
             self._status_logged = False
             device_index = self._resolve_device()
@@ -2102,13 +2110,7 @@ class DictationDaemon:
             self.recording_id += 1
             threading.Thread(target=self._mic_watchdog, args=(self.recording_id,),
                              daemon=True).start()
-            if self.remote is not None:
-                # Connect while the user speaks, so the tunnel is ready at stop.
-                threading.Thread(target=self.remote.prepare, daemon=True).start()
-            if self.remote is None or self.remote.known_down():
-                # The local server will do this one: have systemd start it
-                # now so its model loads while the user speaks.
-                self.local.warm()
+            self._prepare_servers()
 
             # Start streaming transcription worker if in streaming mode
             if self.streaming_mode:
@@ -2123,6 +2125,67 @@ class DictationDaemon:
         log(f"Recording started ({mode_str} mode, input: {self.device_name})")
         notify(f"🎤 Recording ({mode_str})...", "low")
         return "Recording"
+
+    def _prepare_servers(self):
+        """Get a Whisper server ready while the user speaks; never blocks."""
+        if self.remote is not None:
+            # Connect now, so the tunnel is ready at stop.
+            threading.Thread(target=self.remote.prepare, daemon=True).start()
+        if self.remote is None or self.remote.known_down():
+            # The local server will do this one: have systemd start it
+            # now so its model loads while the user speaks.
+            self.local.warm()
+
+    def toggle_pause(self) -> str:
+        """Pause the recording, or resume it if paused.
+
+        The audio on both sides of a pause is one recording: it is transcribed
+        and rewritten together at stop.
+        """
+        with self.lock:
+            if not self.recording:
+                response, note, sound = "Not recording", "Not recording, nothing to pause", None
+            elif self.paused:
+                response, note, sound = self._resume()
+            else:
+                response, note, sound = self._pause()
+        log(f"Pause toggled: {response}")
+        notify(note, "normal")
+        if sound:
+            play_sound(sound)
+        return response
+
+    def _pause(self) -> tuple:
+        """Stop the mic, keeping the audio so far. Caller holds self.lock."""
+        self.paused = True
+        # The stream is stopped, not closed: nothing said meanwhile is captured,
+        # and resuming reuses the same input.
+        self.stream.stop()
+        if self.streaming_mode:
+            # Type what was said before the interruption now.
+            with self.seg_lock:
+                for item in self.segmenter.flush(0.0):
+                    self.transcribe_queue.put(item)
+                self._reset_streaming_state()
+        return "Paused", "⏸️ Paused (Super+C resumes, Super+Z finishes)", "audio-volume-change"
+
+    def _resume(self) -> tuple:
+        """Restart the mic. Caller holds self.lock."""
+        # A long pause outlives the SSH tunnel and a CPU machine's idle server.
+        self._prepare_servers()
+        self.resumed_at = time.monotonic()  # before the watchdog looks again
+        try:
+            self.stream.start()
+        except Exception as e:
+            # Stay paused: stopping still transcribes what was recorded before.
+            log(f"Could not resume input {self.device_name!r}: {e}")
+            return (f"Mic error: {e}",
+                    f"⚠️ Could not resume: {e}. Super+Z finishes with what you recorded.", None)
+        if self.audio_data and not self.streaming_mode:
+            self.audio_data.append(
+                np.zeros((int(PAUSE_JOIN_SECONDS * SAMPLE_RATE), CHANNELS), dtype=np.float32))
+        self.paused = False
+        return "Resumed", "🎤 Recording resumed", "message-new-instant"
 
     def _resolve_device(self):
         """PortAudio index for the configured input (None = default); sets device_name.
@@ -2155,16 +2218,18 @@ class DictationDaemon:
         start = time.monotonic()
         while self.recording and self.recording_id == rec_id and not self.mic_warned:
             time.sleep(0.5)
+            if self.paused:
+                continue
             now = time.monotonic()
             last = self.last_audio_time
             problem = mic_problem(
                 elapsed=now - start,
-                since_audio=now - (last if last is not None else start),
+                since_audio=now - max(last if last is not None else start, self.resumed_at),
                 peak=self.session_peak,
                 got_audio=last is not None,
                 device_name=self.device_name,
             )
-            if problem and self.recording and self.recording_id == rec_id:
+            if problem and self.recording and not self.paused and self.recording_id == rec_id:
                 self.mic_warned = True
                 log(f"WARNING: {problem}")
                 notify(f"⚠️ {problem}", "critical")
@@ -2178,6 +2243,7 @@ class DictationDaemon:
 
             was_streaming = self.streaming_mode
             self.recording = False
+            self.paused = False
             log("Recording flag set to False")
 
             if self.stream:
@@ -2653,13 +2719,15 @@ class DictationDaemon:
 
             if data == "toggle":
                 response = self.toggle()
+            elif data == "pause":
+                response = self.toggle_pause()
             elif data == "start":
                 response = self.start_recording()
             elif data == "stop":
                 response = self.stop_recording()
             elif data == "status":
                 mode = self.get_mode()
-                state = "Recording" if self.recording else "Idle"
+                state = "Paused" if self.paused else "Recording" if self.recording else "Idle"
                 remote = f", {self.remote.status()}" if self.remote is not None else ""
                 response = (f"{state} ({mode} mode, "
                             f"post={self.get_batch_post_cmd()}{remote})")
@@ -2868,11 +2936,11 @@ def main():
             sys.exit(1)
         response = send_command("toggle")
         print(response)
-    elif cmd == "mode":
+    elif cmd in ("mode", "pause"):
         if not is_daemon_running():
             print("Daemon not running. Start with: dictate-daemon.py start")
             sys.exit(1)
-        response = send_command("mode")
+        response = send_command(cmd)
         print(response)
     elif cmd == "status":
         if is_daemon_running():
@@ -2942,7 +3010,7 @@ def main():
             print(f"\nConfigured: {configured!r} -> {e}")
     else:
         print(f"Usage: {sys.argv[0]} "
-              f"[start|stop|toggle|mode|"
+              f"[start|stop|toggle|pause|mode|"
               f"set-mode <batch|streaming>|"
               f"one-shot <batch|streaming> <post_cmd>|"
               f"post-cmd [raw|<wrapper> [args...]]|status|"

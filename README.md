@@ -44,7 +44,7 @@ The install script automatically:
 - Installs dependencies (faster-whisper, sounddevice, etc.)
 - Detects NVIDIA GPU and installs cuDNN for acceleration
 - Configures GPU or CPU mode appropriately
-- Sets up keyboard shortcuts (GNOME) - **Super+Z** to toggle, **Super+X** for mode picker
+- Sets up keyboard shortcuts (GNOME) - **Super+Z** to toggle, **Super+X** for mode picker, **Super+C** to pause
 - Configures autostart so the daemon starts on login
 
 ### Manual Install
@@ -79,6 +79,8 @@ chmod +x *.py *.sh
 2. **Speak** your message
 3. **Press Super+Z** again - Stops, transcribes, and types at cursor
 
+If you are interrupted, press **Super+C** to pause and Super+C again to resume. Nothing is recorded while paused, and the parts are transcribed and rewritten together as one dictation. Super+Z while paused finishes the dictation.
+
 On a machine without a GPU, the local Whisper server starts on demand and stops after 10 idle minutes, so the first dictation after a pause waits ~3 seconds for the model to load. On a GPU machine it stays loaded.
 
 ### Choosing a Mode
@@ -100,6 +102,9 @@ The selection is remembered and shown at the top of the menu on the next open. A
 
 # Toggle recording
 ./start-dictation-daemon.sh toggle
+
+# Pause or resume the recording
+./start-dictation-daemon.sh pause
 
 # Check status
 ./start-dictation-daemon.sh status
@@ -197,9 +202,9 @@ cloud model and before changing the production prompts.
 ### Custom Keyboard Shortcut
 
 ```bash
-# Use different shortcuts (toggle, mode-picker)
-./setup-shortcut.sh '<Super>F9' '<Super>F10'
-./setup-shortcut.sh '<Ctrl><Alt>d' '<Ctrl><Alt>m'
+# Use different shortcuts (toggle, mode-picker, pause)
+./setup-shortcut.sh '<Super>F9' '<Super>F10' '<Super>F11'
+./setup-shortcut.sh '<Ctrl><Alt>d' '<Ctrl><Alt>m' '<Ctrl><Alt>p'
 ```
 
 ### Fix Transcription Errors
