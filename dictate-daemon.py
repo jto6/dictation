@@ -1573,6 +1573,24 @@ def _ydotool_type(text: str):
             _run_ydotool(_ydotool_combo("enter"), timeout=5)
 
 
+def _save_clipboard(argv: list) -> bytes | None:
+    """Current clipboard contents, to restore after a paste, or None.
+
+    Only a courtesy, so any failure returns None rather than aborting the
+    paste: a failed save used to send the text to the typing fallback,
+    which presses Enter for each newline. stdin is closed for the reason
+    given in read_clipboard.
+    """
+    try:
+        # Short timeout: a slow clipboard owner shouldn't delay every paste.
+        r = subprocess.run(argv, capture_output=True, timeout=0.5,
+                           stdin=subprocess.DEVNULL)
+    except Exception as e:
+        log(f"paste: could not save the clipboard ({e}); it won't be restored")
+        return None
+    return r.stdout if r.returncode == 0 else None
+
+
 def _paste_wayland(text: str):
     """Paste text on Wayland, using clipboard paste for terminals and ydotool type otherwise.
 
@@ -1585,12 +1603,7 @@ def _paste_wayland(text: str):
         log("paste: terminal detected, using wl-copy + Ctrl+Shift+V")
         wl_proc = None
         try:
-            # Save current clipboard (stdin closed: see read_clipboard)
-            saved = subprocess.run(
-                ["wl-paste", "--no-newline"],
-                capture_output=True, timeout=2, stdin=subprocess.DEVNULL
-            )
-            saved_clip = saved.stdout if saved.returncode == 0 else None
+            saved_clip = _save_clipboard(["wl-paste", "--no-newline"])
 
             # wl-copy stays alive as the Wayland clipboard owner and never exits,
             # so use Popen (matching _paste_x11's xclip approach).
@@ -1732,12 +1745,7 @@ def _paste_x11(text: str):
         log(f"paste: {label} ({win_class}), using xclip clipboard paste")
         xclip_proc = None
         try:
-            # Save current clipboard (stdin closed: see read_clipboard)
-            saved = subprocess.run(
-                ["xclip", "-selection", "clipboard", "-o"],
-                capture_output=True, timeout=2, stdin=subprocess.DEVNULL
-            )
-            saved_clip = saved.stdout if saved.returncode == 0 else None
+            saved_clip = _save_clipboard(["xclip", "-selection", "clipboard", "-o"])
 
             # xclip stays alive as X11 clipboard owner; use Popen, don't wait.
             xclip_proc = subprocess.Popen(

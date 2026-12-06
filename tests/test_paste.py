@@ -57,3 +57,20 @@ def test_read_clipboard_closes_stdin(monkeypatch):
     monkeypatch.setattr(dd.subprocess, "run", fake_run)
     assert dd.read_clipboard() == "edited"
     assert seen and all(s is subprocess.DEVNULL for s in seen)
+
+
+def test_unreadable_clipboard_still_pastes(x11_terminal, monkeypatch):
+    """A clipboard that can't be saved must not abandon the clipboard paste."""
+    fake_run = dd.subprocess.run
+
+    def reads_time_out(argv, **kwargs):
+        if "-o" in argv:
+            raise subprocess.TimeoutExpired(argv, 0.5)
+        return fake_run(argv, **kwargs)
+
+    monkeypatch.setattr(dd.subprocess, "run", reads_time_out)
+    dd._paste_x11("Point one.\n\nPoint two.")
+    argvs = [argv for argv, _ in x11_terminal]
+    assert ["xdotool", "key", "--clearmodifiers", "ctrl+shift+v"] in argvs
+    assert not any(a[:2] == ["xdotool", "type"] for a in argvs)
+    assert ["xdotool", "key", "--clearmodifiers", "Return"] not in argvs
