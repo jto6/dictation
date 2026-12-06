@@ -1128,7 +1128,11 @@ def read_clipboard() -> str | None:
     """Current clipboard text (Wayland, then X11), or None if unreadable."""
     for argv in (["wl-paste", "--no-newline"], ["xclip", "-o", "-selection", "clipboard"]):
         try:
-            r = subprocess.run(argv, capture_output=True, text=True, timeout=5)
+            # stdin closed: `xclip` may be a wrapper that reads stdin before
+            # anything else, even for -o (the OSC 52 copy wrapper once did),
+            # and with a terminal as stdin it waits until the timeout.
+            r = subprocess.run(argv, capture_output=True, text=True, timeout=5,
+                               stdin=subprocess.DEVNULL)
         except (OSError, subprocess.TimeoutExpired):
             continue
         if r.returncode == 0:
@@ -1581,10 +1585,10 @@ def _paste_wayland(text: str):
         log("paste: terminal detected, using wl-copy + Ctrl+Shift+V")
         wl_proc = None
         try:
-            # Save current clipboard
+            # Save current clipboard (stdin closed: see read_clipboard)
             saved = subprocess.run(
                 ["wl-paste", "--no-newline"],
-                capture_output=True, timeout=2
+                capture_output=True, timeout=2, stdin=subprocess.DEVNULL
             )
             saved_clip = saved.stdout if saved.returncode == 0 else None
 
@@ -1728,10 +1732,10 @@ def _paste_x11(text: str):
         log(f"paste: {label} ({win_class}), using xclip clipboard paste")
         xclip_proc = None
         try:
-            # Save current clipboard
+            # Save current clipboard (stdin closed: see read_clipboard)
             saved = subprocess.run(
                 ["xclip", "-selection", "clipboard", "-o"],
-                capture_output=True, timeout=2
+                capture_output=True, timeout=2, stdin=subprocess.DEVNULL
             )
             saved_clip = saved.stdout if saved.returncode == 0 else None
 
