@@ -2620,6 +2620,7 @@ class DictationDaemon:
         # bulletize writes its cleanup-stage output here (see BULLETIZE_CLEANED_OUT).
         STAGE_FILE.unlink(missing_ok=True)
         env["BULLETIZE_CLEANED_OUT"] = str(STAGE_FILE)
+        env["LLM_REWRITE_LOG"] = "1"  # llm-rewrite reports path, model and time on stderr
         # `--backend local` means Ollama. Use the GPU machine's through the
         # tunnel when it is up; otherwise leave OLLAMA_HOST alone, which is the
         # behavior from before remote support (this machine's Ollama). The
@@ -2632,11 +2633,14 @@ class DictationDaemon:
         try:
             notify(f"✏️ Rewriting ({label})...", "low")
             # Use --stdin to pipe text directly; avoids wl-copy blocking on clipboard write.
-            rewritten = subprocess.run(
+            proc = subprocess.run(
                 [cmd[0], "--stdin"] + cmd[1:],
                 input=text, capture_output=True, text=True,
                 timeout=POST_TIMEOUT_SEC, check=True, env=env,
-            ).stdout
+            )
+            rewritten = proc.stdout
+            for line in proc.stderr.strip().splitlines():
+                log(f"  {label}: {line}")
             if not rewritten.strip():
                 log(f"Post-processor {label} returned empty; using raw")
                 return text, None
