@@ -290,7 +290,7 @@ one frame at a time with its LSTM state carried across calls). The fixed
 
 `pause` (Super+C) stops the input stream but leaves `recording` True, so the
 audio on both sides of an interruption is transcribed and rewritten together.
-That is the point: `text-clean -structure` should lay out the whole dictation,
+That is the point: the `-structure` modes should lay out the whole dictation,
 not each piece. `toggle` while paused finishes the dictation. The stream is
 stopped rather than closed, the mic watchdog ignores paused time, and resuming
 re-prepares the Whisper server, since a long pause outlives the SSH tunnel.
