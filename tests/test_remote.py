@@ -178,7 +178,11 @@ def test_offline_tries_each_host_then_backs_off(wav):
     # Within the back-off window, no new ssh is started.
     backend.prepare()
     assert backend.spawned == ["lan", "wan"]
-    assert backend.status() == "remote down"
+    assert backend.status().startswith("remote unavailable, using local (retry in ")
+
+
+def test_status_idle_before_any_attempt():
+    assert make_backend(free_port()).status() == "remote idle"
 
 
 def test_connecting_tunnel_does_not_delay_streaming(wav):

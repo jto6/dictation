@@ -440,4 +440,7 @@ class RemoteBackend:
                 return f"remote up ({self.server_desc})"
             if self.proc is not None and self.proc.poll() is None:
                 return f"remote connecting ({self.ssh_hosts[self.host_index]})"
-            return "remote down"
+            wait = self.retry_at - time.monotonic()
+            if wait > 0:
+                return f"remote unavailable, using local (retry in {wait:.0f}s)"
+            return "remote idle"

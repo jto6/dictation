@@ -133,7 +133,9 @@ tuning in `CLAUDE.md` behaves identically whichever server ran the model.
   `--backend local` post-cmds (`uses_ollama_backend`) and only when
   `ollama_host()` returns a URL.
 - `status` adds the remote state: `remote up (...)`, `remote connecting
-  (host)`, `remote down`, or `remote off (...)`.
+  (host)`, `remote idle` (no tunnel; the next recording will try one),
+  `remote unavailable, using local (retry in Ns)` (backing off after a
+  failure), or `remote off (...)`.
 - The daemon starts in about a second, since it loads no model.
 
 ### `llm-rewrite` (claudecode_workflows)
